@@ -8,6 +8,7 @@ import {ProtocolExecutorRelease} from "./UpgradeProtocolExecutor.s.sol";
 import {VerifySecurityCandidateStaging} from "./StageSecurityCandidates.s.sol";
 import {RehearseGovernorFleet} from "./RehearseGovernanceBlockers.s.sol";
 import {DCPRecoveryBallot} from "./DCPRecoveryBallot.s.sol";
+import {Test6Proposal40Check} from "./ReviewTest6Proposal40.s.sol";
 import {HybridVoting} from "../../src/HybridVoting.sol";
 import {Executor} from "../../src/Executor.sol";
 import {ImplementationRegistry} from "../../src/ImplementationRegistry.sol";
@@ -64,7 +65,7 @@ abstract contract ActivateProtocolVoting is ProtocolExecutorRelease {
     }
 
     /// @notice Read back staged candidates, ownership, versions and all active root implementations.
-    function verify() external returns (bool) {
+    function verify() public virtual returns (bool) {
         Release memory r = _route();
         Component[5] memory components = _components();
         for (uint256 i; i < components.length; ++i) {
@@ -93,10 +94,11 @@ abstract contract ActivateProtocolVoting is ProtocolExecutorRelease {
         RehearseGovernorFleet.Counts memory c = RehearseGovernorFleet(
                 _helper("RehearseGovernanceBlockers.s.sol:RehearseGovernorFleet")
             ).checkVotingCutover(SECURITY_PLAN, SECURITY_PLAN_DIGEST);
+        bool hasUnresolvedBallot = _hasUnresolvedBallot(c);
         require(vm.revertToStateAndDelete(snapshot));
         if (
             c.affected == 0 || c.missingAuthority != 0 || c.missingWitnesses != 0 || c.invalidElectorates != 0
-                || c.pendingBinding != 0 || c.directActive != 0
+                || hasUnresolvedBallot || c.directActive != 0
         ) {
             revert VotingFleetBlocked(
                 c.missingAuthority, c.missingWitnesses, c.invalidElectorates, c.pendingBinding, c.directActive
@@ -121,6 +123,10 @@ abstract contract ActivateProtocolVoting is ProtocolExecutorRelease {
             if (!_checkRoot(r, step)) revert VotingRootMismatch(step.kind);
         }
         _verifyMainGovernor(dependencies ? active[3] : true);
+    }
+
+    function _hasUnresolvedBallot(RehearseGovernorFleet.Counts memory c) internal virtual returns (bool) {
+        return c.pendingBinding != 0;
     }
 
     function _route() private returns (Release memory r) {
@@ -232,5 +238,27 @@ contract ActivateVotingArbitrum is ActivateProtocolVoting {
 contract ActivateVotingGnosis is ActivateProtocolVoting {
     function _chain() internal pure override returns (uint256) {
         return 100;
+    }
+}
+
+/// @notice Activate the Gnosis voting release, allowing only the identified Test6 ballot to require reproposal.
+/// The four broadcast controller calls are identical to the strict release. No Test6 call is broadcast.
+contract ActivateVotingGnosisWithTest6Reproposal is ActivateVotingGnosis, Test6Proposal40Check {
+    function _isOnlyTest6Proposal40(RehearseGovernorFleet.Counts memory c) internal pure returns (bool) {
+        return c.pendingBinding == 1 && c.lastPendingBallot == keccak256(abi.encode(address(GOVERNOR), ID));
+    }
+
+    function _hasUnresolvedBallot(RehearseGovernorFleet.Counts memory c) internal override returns (bool) {
+        if (!_isOnlyTest6Proposal40(c)) return c.pendingBinding != 0;
+        _checkTest6Creation();
+        _requireOriginalAllowlist();
+        _requireTest6Reproposal();
+        return false;
+    }
+
+    function verify() public override returns (bool) {
+        super.verify();
+        _checkTest6Proposal40();
+        return true;
     }
 }

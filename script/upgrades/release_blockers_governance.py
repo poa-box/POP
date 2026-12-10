@@ -67,8 +67,8 @@ def home(ctx):
     observed = f"Hub owner {pairs[0][0]}, pending owner {pairs[1][0]}. "
     if metric(out, "HomeReady"):
         return observed + "The deployed, reviewed home controller and its real governance scheduling path passed."
-    ctx.blocked(observed + "The governance/timelock path passed on the fork. Complete the actual nomination "
-                "and acceptance under the approved custody policy. Set HOME_TIMELOCK, HOME_CANCELLER, HOME_DELAY "
+    ctx.blocked(observed + "The governance/timelock path passed on the fork. Finish the legacy route migration before nomination "
+                "and acceptance on the successor Hub. Set HOME_TIMELOCK, HOME_DELAY "
                 "and HOME_TIMELOCK_RUNTIME_HASH to verify a deployed controller.")
 
 

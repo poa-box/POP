@@ -5,6 +5,8 @@ import {RemoteCommand} from "./crosschain/RemoteCommand.sol";
 import {PoaManagerHub} from "./crosschain/PoaManagerHub.sol";
 import {TimelockController} from "@openzeppelin/contracts/governance/TimelockController.sol";
 
+address constant POA_ARBITRUM_EXECUTOR = 0xB1ff2Bd0231770ccc91801aa1fae4b3226E1fE41;
+
 /// @notice Target-side controller for a protocol that delegates changes to a Poa organization.
 /// The proposer schedules the exact calls, an independent guardian may cancel, and anyone may
 /// execute a mature operation during the grace period. The delay is fixed for this controller.
@@ -29,12 +31,20 @@ contract ProtocolTimelock is TimelockController {
     constructor(address proposer, address canceller, uint256 delay)
         TimelockController(delay, _singleton(proposer), _singleton(address(0)), address(0))
     {
-        if (proposer == address(0) || canceller == address(0) || proposer == canceller || delay < MINIMUM_DELAY) {
+        if (
+            proposer == address(0) || canceller == address(0) || (proposer == canceller && !_allowsSharedGuardian())
+                || delay < MINIMUM_DELAY
+        ) {
             revert InvalidPolicy();
         }
         governanceProposer = proposer;
         governanceGuardian = canceller;
         _grantRole(CANCELLER_ROLE, canceller);
+    }
+
+    /// @dev Constructor-only policy. Generic protocol handoffs require an independent guardian.
+    function _allowsSharedGuardian() internal pure virtual returns (bool) {
+        return false;
     }
 
     function _singleton(address account) private pure returns (address[] memory accounts) {
@@ -165,5 +175,16 @@ contract ProtocolTimelock is TimelockController {
         if (readyAt > 1 && block.timestamp > readyAt && block.timestamp - readyAt > EXECUTION_WINDOW) {
             revert ExpiredOperation();
         }
+    }
+}
+
+/// @notice Arbitrum home Hub controller. Poa's Executor alone may schedule or cancel a release.
+contract PoaArbitrumHubTimelock is ProtocolTimelock {
+    constructor(uint256 delay) ProtocolTimelock(POA_ARBITRUM_EXECUTOR, POA_ARBITRUM_EXECUTOR, delay) {
+        if (block.chainid != 42161 || POA_ARBITRUM_EXECUTOR.code.length == 0) revert InvalidPolicy();
+    }
+
+    function _allowsSharedGuardian() internal pure override returns (bool) {
+        return true;
     }
 }

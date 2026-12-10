@@ -3,7 +3,7 @@ pragma solidity ^0.8.20;
 
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 import {PoaManager} from "../../src/PoaManager.sol";
-import {ProtocolTimelock} from "../../src/ProtocolTimelock.sol";
+import {ProtocolTimelock, POA_ARBITRUM_EXECUTOR} from "../../src/ProtocolTimelock.sol";
 import {RemoteCommand} from "../../src/crosschain/RemoteCommand.sol";
 import {Ownable2Step} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 
@@ -16,16 +16,28 @@ library ProtocolCustody {
         internal
         view
     {
+        require(proposer != guardian, "Wrong timelock policy");
+        _verify(account, proposer, guardian, delay, expectedHash);
+    }
+
+    function verifyArbitrumHub(address account, uint256 delay, bytes32 expectedHash) internal view {
+        require(block.chainid == 42161 && POA_ARBITRUM_EXECUTOR.code.length != 0, "Arbitrum Poa Executor required");
+        _verify(account, POA_ARBITRUM_EXECUTOR, POA_ARBITRUM_EXECUTOR, delay, expectedHash);
+    }
+
+    function _verify(address account, address proposer, address guardian, uint256 delay, bytes32 expectedHash)
+        private
+        view
+    {
         require(account.code.length != 0 && account.codehash == expectedHash, "Unreviewed timelock");
         ProtocolTimelock t = ProtocolTimelock(payable(account));
         require(
-            proposer != address(0) && guardian != address(0) && proposer != guardian && delay >= 2 days
-                && t.getMinDelay() == delay,
+            proposer != address(0) && guardian != address(0) && delay >= 2 days && t.getMinDelay() == delay,
             "Wrong timelock policy"
         );
         require(t.governanceProposer() == proposer && t.governanceGuardian() == guardian, "Wrong immutable owners");
         // This runtime gates each privilege to the immutable identities, one open execution role,
-        // two cancellers and a single self-admin. These memberships determine the complete set.
+        // the specified cancellers and a single self-admin. These memberships determine the complete set.
         require(
             t.hasRole(t.DEFAULT_ADMIN_ROLE(), account) && t.hasRole(t.PROPOSER_ROLE(), proposer)
                 && t.hasRole(t.EXECUTOR_ROLE(), address(0)) && t.hasRole(t.CANCELLER_ROLE(), guardian)

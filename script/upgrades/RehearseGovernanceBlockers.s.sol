@@ -15,7 +15,8 @@ import {VotingErrors} from "../../src/libs/VotingErrors.sol";
 import {DirectDemocracyVoting} from "../../src/DirectDemocracyVoting.sol";
 import {OrgRegistry} from "../../src/OrgRegistry.sol";
 import {PoaManager} from "../../src/PoaManager.sol";
-import {ProtocolTimelock} from "../../src/ProtocolTimelock.sol";
+import {ProtocolTimelock, PoaArbitrumHubTimelock} from "../../src/ProtocolTimelock.sol";
+import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 import {GovernanceFactory} from "../../src/factories/GovernanceFactory.sol";
 import {CashOutRelay} from "../../src/cashout/CashOutRelay.sol";
 import {ProtocolCustody} from "../helpers/ProtocolCustody.sol";
@@ -80,6 +81,7 @@ contract RehearseGovernorFleet is SecurityCandidateStaging {
         uint256 pendingBinding;
         uint256 directActive;
         uint256 retiredVerified;
+        bytes32 lastPendingBallot; // Identifies the ballot when pendingBinding is exactly one.
     }
 
     struct Fleet {
@@ -364,6 +366,7 @@ contract RehearseGovernorFleet is SecurityCandidateStaging {
                 console2.log("Closed v14 binding proposal with zero votes and zero power", proxy, record.id);
             } else {
                 ++c.pendingBinding;
+                c.lastPendingBallot = keccak256(abi.encode(proxy, record.id));
                 console2.log("Unfinalized binding proposal requiring reconciliation", proxy, record.id);
             }
         }
@@ -441,22 +444,33 @@ contract RehearseArbitrumTargetHandoff is SimExecutorUpgrade, ForkHybridBallot {
 
     function rehearseHome() external {
         require(block.chainid == 42161, "Arbitrum required");
-        Ownable2Step target = Ownable2Step(HUB);
+        PoaManagerHub legacy = PoaManagerHub(payable(HUB));
+        PoaManager manager = legacy.poaManager();
+        address activeHub = manager.owner();
+        bool migrated = activeHub != HUB;
+        if (migrated) {
+            require(legacy.paused(), "legacy Hub still active");
+            PoaManagerHub referenceHub = new PoaManagerHub(address(manager), address(legacy.mailbox()));
+            require(activeHub.codehash == address(referenceHub).codehash, "unexpected successor Hub");
+        }
+        Ownable2Step target = Ownable2Step(activeHub);
         address original = target.owner();
         address nominee = target.pendingOwner();
         bool reviewed = vm.envOr("HOME_TIMELOCK", address(0)) != address(0);
         ProtocolTimelock controller;
         if (reviewed) {
             controller = ProtocolTimelock(payable(vm.envAddress("HOME_TIMELOCK")));
-            _reviewController(
-                controller,
-                vm.envAddress("HOME_CANCELLER"),
-                vm.envUint("HOME_DELAY"),
-                vm.envBytes32("HOME_TIMELOCK_RUNTIME_HASH")
-            );
+            uint256 delay = vm.envUint("HOME_DELAY");
+            bytes32 expectedHash = vm.envBytes32("HOME_TIMELOCK_RUNTIME_HASH");
+            if (vm.envOr("HOME_CANCELLER", POA_EXECUTOR) == POA_EXECUTOR) {
+                require(migrated, "complete the successor Hub migration first");
+                ProtocolCustody.verifyArbitrumHub(address(controller), delay, expectedHash);
+                require(address(new PoaArbitrumHubTimelock(delay)).codehash == expectedHash, "unexpected Hub timelock");
+            } else {
+                _reviewController(controller, vm.envAddress("HOME_CANCELLER"), delay, expectedHash);
+            }
         } else {
-            address temporaryGuardian = address(uint160(uint256(keccak256("Poa fork rehearsal guardian"))));
-            controller = new ProtocolTimelock(POA_EXECUTOR, temporaryGuardian, 2 days);
+            controller = new PoaArbitrumHubTimelock(2 days);
         }
         _executorForBallot();
         bool ready = reviewed && original == address(controller) && nominee == address(0);
@@ -465,11 +479,11 @@ contract RehearseArbitrumTargetHandoff is SimExecutorUpgrade, ForkHybridBallot {
         } else {
             // An existing controller can exercise its governor without changing the nominated owner.
             ProtocolTimelock.CheckedCall memory action;
-            action.target = HUB;
-            action.runtimeHash = HUB.codehash;
+            action.target = activeHub;
+            action.runtimeHash = activeHub.codehash;
             action.data = abi.encodeCall(target.owner, ());
             action.returnHash = keccak256(abi.encode(original));
-            action.beforeChecks = ProtocolCustody.check(HUB, action.data, action.returnHash);
+            action.beforeChecks = ProtocolCustody.check(activeHub, action.data, action.returnHash);
             action.afterChecks = action.beforeChecks;
             _throughBallot(controller, abi.encodeCall(controller.callChecked, (action)), "Verify home custody");
             require(target.owner() == original && target.pendingOwner() == nominee, "home custody changed");

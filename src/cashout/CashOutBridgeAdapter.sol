@@ -90,6 +90,8 @@ contract CashOutBridgeAdapter is ReentrancyGuard {
         token.forceApprove(address(relay), amount);
         relay.executeFundedDelivery(requestHash, amounts, tokens, payload);
         token.forceApprove(address(relay), 0);
+        // The guarded delivery must preserve the adapter's starting balance, including any unrelated funds.
+        // slither-disable-next-line reentrancy-balance
         if (token.balanceOf(address(this)) != beforeBalance) revert InexactFunding();
     }
 }
