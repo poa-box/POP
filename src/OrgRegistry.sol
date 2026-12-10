@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import "@openzeppelin-contracts-upgradeable/contracts/access/OwnableUpgradeable.sol";
 import "@openzeppelin-contracts-upgradeable/contracts/proxy/utils/Initializable.sol";
 import {ValidationLib} from "./libs/ValidationLib.sol";
+import {SwitchableBeacon} from "./SwitchableBeacon.sol";
 import {IHats} from "@hats-protocol/src/Interfaces/IHats.sol";
 
 /* ─────────── Custom errors ─────────── */
@@ -15,7 +16,7 @@ error ContractUnknown();
 error NotOrgExecutor();
 error NotOrgMetadataAdmin();
 error OwnerOnlyDuringBootstrap(); // deployer tried after bootstrap
-error AutoUpgradeRequired(); // deployer must set autoUpgrade=true
+error InvalidStaticBeacon();
 error NotRegistryAdmin(); // neither the registry owner nor the PoaManager
 
 /// @notice Minimal `owner()` view used to resolve the PoaManager from this proxy's beacon.
@@ -302,7 +303,7 @@ contract OrgRegistry is Initializable, OwnableUpgradeable {
     /* ══════════ CONTRACT  REGISTRATION  ══════════ */
     /**
      *  ‑ During **bootstrap** (`o.bootstrap == true`) the registry owner _may_
-     *    register contracts **if and only if `autoUpgrade == true`.**
+     *    register contracts. Static deployments must use a verified, populated static beacon.
      *  ‑ Pass `lastRegister = true` on the deployer's final call, or let the
      *    executor register at least once, to end the bootstrap phase.
      *
@@ -326,9 +327,9 @@ contract OrgRegistry is Initializable, OwnableUpgradeable {
         bool callerIsExecutor = (o.executor != address(0) && msg.sender == o.executor);
 
         if (callerIsOwner) {
-            // owner path allowed only during bootstrap, _and_ must opt‑in to auto‑upgrade
+            // Owner registrations are limited to bootstrap.
             if (!o.bootstrap) revert OwnerOnlyDuringBootstrap();
-            if (!autoUp) revert AutoUpgradeRequired();
+            if (!autoUp) _requireStaticBeacon(beacon);
         } else if (!callerIsExecutor) {
             revert NotOrgExecutor();
         }
@@ -381,9 +382,8 @@ contract OrgRegistry is Initializable, OwnableUpgradeable {
         bool callerIsExecutor = (o.executor != address(0) && msg.sender == o.executor);
 
         if (callerIsOwner) {
-            // owner path allowed only during bootstrap, and must opt-in to auto-upgrade
+            // Owner registrations are limited to bootstrap.
             if (!o.bootstrap) revert OwnerOnlyDuringBootstrap();
-            if (!autoUpgrade) revert AutoUpgradeRequired();
         } else if (!callerIsExecutor) {
             revert NotOrgExecutor();
         }
@@ -400,6 +400,8 @@ contract OrgRegistry is Initializable, OwnableUpgradeable {
             ) {
                 revert InvalidParam();
             }
+
+            if (callerIsOwner && !autoUpgrade) _requireStaticBeacon(reg.beacon);
 
             // Check not already registered
             if (l.proxyOf[orgId][reg.typeId] != address(0)) {
@@ -425,6 +427,13 @@ contract OrgRegistry is Initializable, OwnableUpgradeable {
         // Finalize bootstrap if executor registered OR deployer signalled completion
         if ((o.executor != address(0) && callerIsExecutor) || (callerIsOwner && lastRegister)) {
             o.bootstrap = false;
+        }
+    }
+
+    function _requireStaticBeacon(address beacon) private view {
+        SwitchableBeacon b = SwitchableBeacon(beacon);
+        if (b.mode() != SwitchableBeacon.Mode.Static || b.implementation().code.length == 0) {
+            revert InvalidStaticBeacon();
         }
     }
 
@@ -508,6 +517,7 @@ contract OrgRegistry is Initializable, OwnableUpgradeable {
             revert NotOrgExecutor();
         }
 
+        if (topHatId == 0 || (l.topHatOf[orgId] != 0 && l.topHatOf[orgId] != topHatId)) revert InvalidParam();
         l.topHatOf[orgId] = topHatId;
         for (uint256 i = 0; i < roleHatIds.length; i++) {
             l.roleHatOf[orgId][i] = roleHatIds[i];

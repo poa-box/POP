@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import "forge-std/Script.sol";
 import "forge-std/console.sol";
 import {TaskManager} from "../../src/TaskManager.sol";
+import {ReviewedRelease} from "../helpers/ReviewedRelease.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 import {PoaManager} from "../../src/PoaManager.sol";
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
@@ -56,7 +57,7 @@ address constant DD = 0x4aC8B5ebEb9D8C3dE3180ddF381D552d59e8835a;
 address constant HUB = 0xB72840B343654eAfb2CFf7acC4Fc6b59E6c3CC71;
 address constant GNOSIS_POA_MANAGER = 0x794fD39e75140ee1545B1B022E5486B7c863789b;
 address constant ARBITRUM_POA_MANAGER = 0xFF585Fae4A944cD173B19158C6FC5E08980b0815;
-uint256 constant HYPERLANE_FEE = 0.005 ether;
+
 // Hudson — owner of PoaManagerHub (Arbitrum), PoaManagerSatellite (Gnosis), DeterministicDeployer.
 address constant HUDSON_ADMIN = 0xA6F4D9f44Dd980b7168D829d5f74c2b00a46b2c9;
 // PoaManagerSatellite on Gnosis — owner of the Gnosis PoaManager; the real caller post-relay.
@@ -96,7 +97,7 @@ contract Step2_UpgradeFromArbitrum is Script {
         PoaManagerHub hub = PoaManagerHub(payable(HUB));
         DeterministicDeployer dd = DeterministicDeployer(DD);
 
-        require(hub.owner() == deployer, "Deployer must own Hub");
+        // The checked release executes through the owning timelock after handoff.
         require(!hub.paused(), "Hub is paused");
 
         bytes32 salt = dd.computeSalt("TaskManager", VERSION);
@@ -113,7 +114,7 @@ contract Step2_UpgradeFromArbitrum is Script {
             console.log("Already deployed on Arbitrum");
         }
 
-        hub.upgradeBeaconCrossChain{value: HYPERLANE_FEE}("TaskManager", predicted, VERSION);
+        ReviewedRelease.upgrade(hub, "TaskManager", predicted, VERSION);
         console.log("Beacon upgraded cross-chain");
 
         vm.stopBroadcast();
@@ -451,7 +452,7 @@ contract DryRun_ArbitrumUpgrade is UnclaimDryRunBase {
     function _upgradeBeacon(address newImpl) internal override {
         vm.deal(HUDSON_ADMIN, 1 ether);
         vm.prank(HUDSON_ADMIN);
-        PoaManagerHub(payable(HUB)).upgradeBeaconCrossChain{value: HYPERLANE_FEE}("TaskManager", newImpl, VERSION);
+        ReviewedRelease.upgrade(PoaManagerHub(payable(HUB)), "TaskManager", newImpl, VERSION);
     }
 
     function _liveProxy() internal pure override returns (address) {

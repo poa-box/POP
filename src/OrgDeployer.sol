@@ -24,6 +24,13 @@ interface IExecutorAdmin {
     function configureModule(address target, bytes calldata data) external returns (bytes memory);
     function acceptBeaconOwnership(address beacon) external;
     function configureParticipationToken(address token, address taskManager, address educationHub) external;
+    function configureInitialRewardLimits(
+        address token,
+        address educationHub,
+        uint256 epochCap,
+        uint256 awardCap,
+        uint128 educationCap
+    ) external;
 }
 
 interface IPaymasterHub {
@@ -228,8 +235,7 @@ contract OrgDeployer is Initializable {
      */
     function setUniversalPasskeyFactory(address _universalFactory) external {
         Layout storage l = _layout();
-        if (msg.sender != l.poaManager) revert InvalidAddress();
-        if (_universalFactory == address(0)) revert InvalidAddress();
+        _checkFactoryUpdate(l, _universalFactory);
         l.universalPasskeyFactory = _universalFactory;
     }
 
@@ -260,10 +266,13 @@ contract OrgDeployer is Initializable {
         return (address(l.governanceFactory), address(l.accessFactory), address(l.modulesFactory));
     }
 
+    function _checkFactoryUpdate(Layout storage l, address factory) private view {
+        if (msg.sender != l.poaManager || factory == address(0)) revert InvalidAddress();
+    }
+
     function setModulesFactory(address _modulesFactory) external {
         Layout storage l = _layout();
-        if (msg.sender != l.poaManager) revert InvalidAddress();
-        if (_modulesFactory == address(0)) revert InvalidAddress();
+        _checkFactoryUpdate(l, _modulesFactory);
         l.modulesFactory = ModulesFactory(_modulesFactory);
         emit ModulesFactoryUpdated(_modulesFactory);
     }
@@ -272,16 +281,14 @@ contract OrgDeployer is Initializable {
     /// @dev Same rationale as setModulesFactory. Only callable by PoaManager.
     function setGovernanceFactory(address _governanceFactory) external {
         Layout storage l = _layout();
-        if (msg.sender != l.poaManager) revert InvalidAddress();
-        if (_governanceFactory == address(0)) revert InvalidAddress();
+        _checkFactoryUpdate(l, _governanceFactory);
         l.governanceFactory = GovernanceFactory(_governanceFactory);
         emit GovernanceFactoryUpdated(_governanceFactory);
     }
 
     function setAccessFactory(address _accessFactory) external {
         Layout storage l = _layout();
-        if (msg.sender != l.poaManager) revert InvalidAddress();
-        if (_accessFactory == address(0)) revert InvalidAddress();
+        _checkFactoryUpdate(l, _accessFactory);
         l.accessFactory = AccessFactory(_accessFactory);
         emit AccessFactoryUpdated(_accessFactory);
     }
@@ -420,12 +427,11 @@ contract OrgDeployer is Initializable {
 
         // Every role bitmap addresses ROLE indices only — a bit past the role count would produce a
         // permission row with no subject behind it.
-        uint256 mask = len == 256 ? type(uint256).max : (1 << len) - 1;
         RoleAssignments calldata ra = params.roleAssignments;
         uint256 union = ra.quickJoinRolesBitmap | ra.tokenMemberRolesBitmap | ra.tokenApproverRolesBitmap
             | ra.taskCreatorRolesBitmap | ra.educationCreatorRolesBitmap | ra.educationMemberRolesBitmap
             | ra.hybridProposalCreatorRolesBitmap | ra.ddVotingRolesBitmap | ra.ddCreatorRolesBitmap;
-        if (union & ~mask != 0) revert InvalidRoleConfiguration();
+        if (union >> len != 0) revert InvalidRoleConfiguration();
 
         if (params.taskManagerPerms.roleIndices.length != params.taskManagerPerms.masks.length) {
             revert InvalidRoleConfiguration();
@@ -437,13 +443,28 @@ contract OrgDeployer is Initializable {
 
     /*════════════════  MAIN DEPLOYMENT FUNCTION  ════════════════*/
 
-    /// @notice Deploy a full org without ZK Email invites.
-    function deployFullOrg(DeploymentParams calldata params) external payable returns (DeploymentResult memory result) {
-        ModulesFactory.ZkEmailConfig memory emptyZk; // disabled — the module is skipped
-        result = _deployFullOrgGuarded(params, emptyZk);
+    struct IssuancePolicy {
+        uint256 epochCap;
+        uint256 delegatedAwardCap;
+        uint128 creatorRewardCap;
     }
 
-    /// @notice Deploy a full org and opt into ZK Email role invitations with an initial allowlist.
+    /// @notice Configure reward ceilings in the same transaction as initial governance installation.
+    function deployFullOrgWithIssuanceLimits(
+        DeploymentParams calldata params,
+        ModulesFactory.ZkEmailConfig calldata zkConfig,
+        IssuancePolicy calldata policy
+    ) external payable returns (DeploymentResult memory) {
+        return _deployFullOrgGuarded(params, zkConfig, policy);
+    }
+
+    /// @notice Deploy a full org with issuance disabled until governance sets reward ceilings.
+    function deployFullOrg(DeploymentParams calldata params) external payable returns (DeploymentResult memory result) {
+        ModulesFactory.ZkEmailConfig memory emptyZk; // disabled — the module is skipped
+        result = _deployFullOrgGuarded(params, emptyZk, IssuancePolicy(0, 0, 0));
+    }
+
+    /// @notice Deploy a full org with ZK Email invitations and issuance disabled until governance sets reward ceilings.
     /// @dev The ZkEmailInvites module deploys only if `zkConfig.enabled` AND the chain has the ZK
     ///      Email infra wired (verifier + DKIM registry via setZkEmailInfrastructure) AND the
     ///      ZkEmailInvites beacon is registered. Domain/email rules use role-index bitmaps,
@@ -453,19 +474,20 @@ contract OrgDeployer is Initializable {
         payable
         returns (DeploymentResult memory result)
     {
-        result = _deployFullOrgGuarded(params, zkConfig);
+        result = _deployFullOrgGuarded(params, zkConfig, IssuancePolicy(0, 0, 0));
     }
 
-    function _deployFullOrgGuarded(DeploymentParams calldata params, ModulesFactory.ZkEmailConfig memory zkConfig)
-        internal
-        returns (DeploymentResult memory result)
-    {
+    function _deployFullOrgGuarded(
+        DeploymentParams calldata params,
+        ModulesFactory.ZkEmailConfig memory zkConfig,
+        IssuancePolicy memory policy
+    ) internal returns (DeploymentResult memory result) {
         // Manual reentrancy guard
         Layout storage l = _layout();
         if (l._status == 2) revert Reentrant();
         l._status = 2;
 
-        result = _deployFullOrgInternal(params, zkConfig);
+        result = _deployFullOrgInternal(params, zkConfig, policy);
 
         // Reset reentrancy guard
         l._status = 1;
@@ -475,10 +497,11 @@ contract OrgDeployer is Initializable {
 
     /*════════════════  INTERNAL ORCHESTRATION  ════════════════*/
 
-    function _deployFullOrgInternal(DeploymentParams calldata params, ModulesFactory.ZkEmailConfig memory zkConfig)
-        internal
-        returns (DeploymentResult memory result)
-    {
+    function _deployFullOrgInternal(
+        DeploymentParams calldata params,
+        ModulesFactory.ZkEmailConfig memory zkConfig,
+        IssuancePolicy memory policy
+    ) internal returns (DeploymentResult memory result) {
         Layout storage l = _layout();
 
         /* 1. Validate configuration */
@@ -526,6 +549,17 @@ contract OrgDeployer is Initializable {
                 result.taskManager,
                 params.educationHubConfig.enabled ? result.educationHub : address(0)
             );
+
+        if (policy.epochCap != 0 || policy.delegatedAwardCap != 0 || policy.creatorRewardCap != 0) {
+            IExecutorAdmin(result.executor)
+                .configureInitialRewardLimits(
+                    result.participationToken,
+                    result.educationHub,
+                    policy.epochCap,
+                    policy.delegatedAwardCap,
+                    policy.creatorRewardCap
+                );
+        }
 
         /* 10. Bootstrap initial projects and tasks, mirroring their role permissions into the
                authority's per-project TM_PERMS rows (the module reads permissions there). */
@@ -708,13 +742,18 @@ contract OrgDeployer is Initializable {
         IExecutorAdmin exec = IExecutorAdmin(result.executor);
         bytes memory setAuth = abi.encodeCall(IExecutorAdmin.setMembershipAuthority, (auth.authority));
 
-        exec.configureModule(result.quickJoin, setAuth);
-        exec.configureModule(result.participationToken, setAuth);
-        exec.configureModule(result.taskManager, setAuth);
-        exec.configureModule(result.directDemocracyVoting, setAuth);
-        exec.configureModule(result.hybridVoting, setAuth);
-        if (result.educationHub != address(0)) {
-            exec.configureModule(result.educationHub, setAuth);
+        address[6] memory modules = [
+            result.quickJoin,
+            result.participationToken,
+            result.taskManager,
+            result.directDemocracyVoting,
+            result.hybridVoting,
+            result.educationHub
+        ];
+        for (uint256 i; i < modules.length; ++i) {
+            // EducationHub is optional. A missing required module must abort deployment.
+            if (modules[i] == address(0) && i == modules.length - 1) continue;
+            exec.configureModule(modules[i], setAuth);
         }
         // On the Executor the setter repoints `l.hats` itself, so every hats() consumer
         // (mintHatsForUser, ZkEmailInvites) follows automatically.
@@ -750,6 +789,7 @@ contract OrgDeployer is Initializable {
         }
 
         exec.configureModule(auth.authority, abi.encodeCall(IAuthoritySeed.setPaused, (false)));
+        _layout().governanceFactory.validateElectorate(result.hybridVoting, users);
     }
 
     /// @dev Genesis membership set (Executor on ADMIN + every seeded role wearer). Built in
@@ -1038,8 +1078,8 @@ contract OrgDeployer is Initializable {
             config.typeTargets = typeTargets;
             config.typeIds = typeIds;
             // autoUpgrade orgs mirror the global rulebook; pinned orgs get a Static local snapshot of
-            // it and vote changes in afterwards (bootstrap currently requires autoUpgrade=true, so
-            // Static-at-deploy is future-proofing). Per-selector local rules stay empty.
+            // it and vote changes in afterwards.
+            // Per-selector local rules stay empty.
             config.rulesMode = params.autoUpgrade ? 0 : 1;
 
             IPaymasterHub(l.paymasterHub).registerAndConfigureOrg{value: msg.value}(

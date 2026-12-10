@@ -293,27 +293,8 @@ contract SimPaymasterClaimSubject is PaymasterClaimBase {
 /// @notice Hudson: upgrade the PaymasterHub beacon (v-zkemail-4) + set Test6's claim budget.
 /// @dev Run AFTER BroadcastEmailEligibilityUpgrade (the claim execution path needs that wave).
 contract BroadcastPaymasterClaimUpgrade is PaymasterClaimBase {
-    function run() public {
-        uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
-        require(vm.addr(key) == HUDSON, "Sender must be Hudson (Satellite owner)");
-        console.log("\n=== Broadcast: PaymasterHub SUBJECT_TYPE_CLAIM upgrade (v-zkemail-4) ===");
-
-        vm.startBroadcast(key);
-        address newHub = address(new PaymasterHub());
-        ISatelliteP(SATELLITE).upgradeBeaconDirect("PaymasterHub", newHub, VERSION);
-        ISatelliteP(SATELLITE).adminCall(PAYMASTER, _setBudgetCalldata());
-        vm.stopBroadcast();
-
-        require(
-            IPoaManagerViewP(POA_MANAGER).getCurrentImplementationById(keccak256("PaymasterHub")) == newHub,
-            "hub beacon not upgraded"
-        );
-        PaymasterHub.Budget memory b =
-            PaymasterHub(payable(PAYMASTER)).getBudget(TEST6_ORG, _claimSubjectKey(TEST6_PROXY));
-        require(b.capPerEpoch > 0, "claim budget not set");
-        console.log("  new PaymasterHub impl:", newHub);
-        console.log("  Test6 claim budget capPerEpoch:", uint256(b.capPerEpoch));
-        console.log("Done. Frontend can now sponsor claims with SUBJECT_TYPE_CLAIM (0x05).");
+    function run() public pure {
+        revert("Use the per-chain PaymasterHub liquidity migration");
     }
 }
 

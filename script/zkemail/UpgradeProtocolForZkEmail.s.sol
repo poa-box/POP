@@ -7,6 +7,7 @@ import "forge-std/console.sol";
 import {OrgDeployer} from "../../src/OrgDeployer.sol";
 import {ModulesFactory} from "../../src/factories/ModulesFactory.sol";
 import {ZkEmailInvites} from "../../src/ZkEmailInvites.sol";
+import {ReviewedRelease} from "../helpers/ReviewedRelease.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
 
@@ -50,8 +51,7 @@ import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.
  *   # Broadcast — Step1 deploys the impls on Gnosis so they exist when the relay lands:
  *   source .env && FOUNDRY_PROFILE=production forge script \
  *     script/zkemail/UpgradeProtocolForZkEmail.s.sol:Step1_DeployImplsOnGnosis --rpc-url gnosis --broadcast --slow
- *   # Step2 deploys the impls on Arbitrum + dispatches all three upgrades cross-chain (needs ~0.015 ETH for
- *   # the 3 Hyperlane messages):
+ *   # Step2 deploys the impls on Arbitrum. Fund the reviewed fees for all three cross-chain operations.
  *   source .env && FOUNDRY_PROFILE=production forge script \
  *     script/zkemail/UpgradeProtocolForZkEmail.s.sol:Step2_UpgradeFromArbitrum --rpc-url arbitrum --broadcast --slow
  *   # Step3 (after ~5 min relay) verifies Gnosis:
@@ -77,8 +77,6 @@ abstract contract UpgradeBase is Script {
     // OrgDeployer proxy — SAME deterministic address on both chains (verified: namespace slot+4 ==
     // ARB_POA_MANAGER on Arbitrum and == GNOSIS_POA_MANAGER on Gnosis).
     address internal constant ORG_DEPLOYER = 0x1Ad59E785E3aec1c53069f78bEcC24EcFE6a5d1c;
-
-    uint256 internal constant HYPERLANE_FEE = 0.005 ether; // per active satellite, per cross-chain call
 
     // CLAUDE.md: probe ImplementationRegistry + CREATE2 for a free (typeName,version) on BOTH chains.
     // Confirmed 2026-06-24: OrgDeployer/v-zkemail-1 FREE on Gnosis (registry + CREATE2) and Arbitrum;
@@ -131,11 +129,11 @@ abstract contract UpgradeBase is Script {
     }
 
     /// @dev The three cross-chain dispatches (Arbitrum-local write + Gnosis broadcast each). Caller must
-    ///      hold ≥ 3 * HYPERLANE_FEE. Used by both the broadcast (Step2) and the fork sim.
+    ///      fund the sum of the three releases’ committed destination fees. Used by both the broadcast (Step2) and the fork sim.
     function _dispatchCrossChain(PoaManagerHub hub, address orgDeployerImpl, address zkImpl, address mf) internal {
-        hub.upgradeBeaconCrossChain{value: HYPERLANE_FEE}("OrgDeployer", orgDeployerImpl, VERSION);
-        hub.addContractTypeCrossChain{value: HYPERLANE_FEE}("ZkEmailInvites", zkImpl);
-        hub.adminCallCrossChain{value: HYPERLANE_FEE}(ORG_DEPLOYER, _setModulesFactoryCalldata(mf));
+        ReviewedRelease.upgrade(hub, "OrgDeployer", orgDeployerImpl, VERSION);
+        ReviewedRelease.add(hub, "ZkEmailInvites", zkImpl);
+        ReviewedRelease.admin(hub, ORG_DEPLOYER, _setModulesFactoryCalldata(mf));
     }
 
     function _assertArbitrumEffects(address orgDeployerImpl, address zkImpl, address mf) internal view {
@@ -170,11 +168,9 @@ contract Step1_DeployImplsOnGnosis is UpgradeBase {
 contract Step2_UpgradeFromArbitrum is UpgradeBase {
     function run() public {
         uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
-        address sender = vm.addr(key);
         PoaManagerHub hub = PoaManagerHub(payable(ARB_HUB));
-        require(hub.owner() == sender, "Sender must own the Hub");
+        // The checked release executes through the owning timelock after handoff.
         require(!hub.paused(), "Hub is paused");
-        require(sender.balance >= 3 * HYPERLANE_FEE, "need >= 0.015 ETH on Arbitrum for 3 Hyperlane msgs");
 
         console.log("\n=== Step 2: deploy impls on Arbitrum + dispatch all 3 upgrades cross-chain ===");
         vm.startBroadcast(key);

@@ -40,8 +40,19 @@ contract PaymentManager is IPaymentManager, Initializable, OwnableUpgradeable, R
         uint256 totalClaimed; // Running total of claims
         bool finalized; // Whether distribution is closed
         mapping(address => bool) claimed; // Track who has claimed
-        // ── APPENDED (M-08): must stay last; pre-upgrade distributions read this as 0 ──
+        // Append-only upgrade fields. Legacy entries read zero.
         uint256 creationBlock; // Block the distribution was created at (0 for pre-upgrade distributions)
+        uint256 creditVersion;
+        uint256 creditedClaims;
+    }
+
+    /// @dev Previous implementations maintain gross commitments. Keep their meaning intact and
+    /// track the already-paid portion separately. Old code can still claim or finalize safely.
+    struct ClaimCredits {
+        uint256 recognized;
+        uint256 expectedGross;
+        uint256 creationEpoch;
+        uint256 version;
     }
 
     /// @custom:storage-location erc7201:poa.paymentmanager.storage
@@ -56,6 +67,9 @@ contract PaymentManager is IPaymentManager, Initializable, OwnableUpgradeable, R
         uint256 distributionCounter;
         /// @notice Total committed amounts per token across active (non-finalized) distributions
         mapping(address => uint256) totalCommitted;
+        mapping(address => ClaimCredits) claimCredits;
+        uint256 observedCount;
+        uint256 creationEpoch;
     }
 
     bytes32 private constant _STORAGE_SLOT = keccak256("poa.paymentmanager.storage");
@@ -146,24 +160,18 @@ contract PaymentManager is IPaymentManager, Initializable, OwnableUpgradeable, R
 
         Layout storage s = _layout();
 
-        // Check against total committed (existing + new) to prevent over-promising
-        if (payoutToken == address(0)) {
-            if (address(this).balance < s.totalCommitted[address(0)] + amount) revert InsufficientFunds();
-        } else {
-            if (IERC20(payoutToken).balanceOf(address(this)) < s.totalCommitted[payoutToken] + amount) {
-                revert InsufficientFunds();
-            }
-        }
+        ClaimCredits storage credits = _credits(s, payoutToken);
+        _requireAvailable(s, credits, payoutToken, amount);
         s.totalCommitted[payoutToken] += amount;
-
+        credits.expectedGross = s.totalCommitted[payoutToken];
         distributionId = ++s.distributionCounter;
+        s.observedCount = distributionId;
         Distribution storage dist = s.distributions[distributionId];
 
         dist.payoutToken = payoutToken;
         dist.totalAmount = amount;
         dist.checkpointBlock = checkpointBlock;
         dist.merkleRoot = merkleRoot;
-        dist.finalized = false;
         // M-08: anchor the finalize timer to creation, not the (past) checkpoint block.
         dist.creationBlock = block.number;
 
@@ -180,6 +188,10 @@ contract PaymentManager is IPaymentManager, Initializable, OwnableUpgradeable, R
         override
         nonReentrant
     {
+        _claim(distributionId, claimAmount, merkleProof);
+    }
+
+    function _claim(uint256 distributionId, uint256 claimAmount, bytes32[] calldata merkleProof) private {
         Layout storage s = _layout();
         Distribution storage dist = s.distributions[distributionId];
 
@@ -206,6 +218,7 @@ contract PaymentManager is IPaymentManager, Initializable, OwnableUpgradeable, R
         // Mark as claimed
         dist.claimed[msg.sender] = true;
         dist.totalClaimed += claimAmount;
+        _reconcileCommitment(s, dist, distributionId);
 
         // Transfer funds
         if (dist.payoutToken == address(0)) {
@@ -232,45 +245,56 @@ contract PaymentManager is IPaymentManager, Initializable, OwnableUpgradeable, R
             revert ArrayLengthMismatch();
         }
 
-        Layout storage s = _layout();
-
-        for (uint256 i = 0; i < distributionIds.length; i++) {
-            uint256 distributionId = distributionIds[i];
-            uint256 claimAmount = amounts[i];
-            bytes32[] calldata merkleProof = proofs[i];
-
-            Distribution storage dist = s.distributions[distributionId];
-
-            if (dist.totalAmount == 0) revert DistributionNotFound();
-            if (dist.finalized) revert DistributionAlreadyFinalized();
-            if (dist.claimed[msg.sender]) revert AlreadyClaimed();
-            // L-19: opt-out is NOT enforced on the claim path (see claimDistribution).
-
-            // Verify merkle proof
-            bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(msg.sender, claimAmount))));
-            if (!MerkleProof.verify(merkleProof, dist.merkleRoot, leaf)) {
-                revert InvalidProof();
-            }
-
-            // Over-claim guard
-            if (dist.totalClaimed + claimAmount > dist.totalAmount) {
-                revert OverClaimed();
-            }
-
-            // Mark as claimed
-            dist.claimed[msg.sender] = true;
-            dist.totalClaimed += claimAmount;
-
-            // Transfer funds
-            if (dist.payoutToken == address(0)) {
-                (bool success,) = msg.sender.call{value: claimAmount}("");
-                if (!success) revert TransferFailed();
-            } else {
-                IERC20(dist.payoutToken).safeTransfer(msg.sender, claimAmount);
-            }
-
-            emit DistributionClaimed(distributionId, msg.sender, claimAmount);
+        for (uint256 i; i < distributionIds.length; ++i) {
+            _claim(distributionIds[i], amounts[i], proofs[i]);
         }
+    }
+
+    /// @inheritdoc IPaymentManager
+    function reconcileDistributionCommitment(uint256 id) external override nonReentrant {
+        Layout storage s = _layout();
+        Distribution storage dist = s.distributions[id];
+        if (dist.totalAmount == 0) revert DistributionNotFound();
+        if (!dist.finalized) _reconcileCommitment(s, dist, id);
+    }
+
+    function _reconcileCommitment(Layout storage s, Distribution storage dist, uint256 id) private {
+        ClaimCredits storage credits = _credits(s, dist.payoutToken);
+        uint256 previous = dist.creditVersion == credits.version ? dist.creditedClaims : 0;
+        uint256 paid = dist.totalClaimed - previous;
+        if (paid == 0) return;
+        credits.recognized += paid;
+        dist.creditedClaims = dist.totalClaimed;
+        dist.creditVersion = credits.version;
+        emit DistributionCommitmentReconciled(id, paid);
+    }
+
+    function _credits(Layout storage s, address token) private returns (ClaimCredits storage credits) {
+        // An old version creating a distribution can mask an equal-sized finalization. The
+        // monotonic creation counter detects that case even when gross commitments are unchanged.
+        if (s.observedCount != s.distributionCounter) {
+            ++s.creationEpoch;
+            s.observedCount = s.distributionCounter;
+        }
+        credits = s.claimCredits[token];
+        uint256 gross = s.totalCommitted[token];
+        if (credits.expectedGross != gross || credits.creationEpoch != s.creationEpoch) {
+            // A legacy finalization may have consumed some previously recognized claims.
+            // Fall back to gross. Anyone can re-recognize paid claims on still-active IDs.
+            credits.recognized = 0;
+            credits.expectedGross = gross;
+            credits.creationEpoch = s.creationEpoch;
+            ++credits.version;
+        }
+    }
+
+    function _requireAvailable(Layout storage s, ClaimCredits storage credits, address token, uint256 amount)
+        private
+        view
+    {
+        uint256 balance = token == address(0) ? address(this).balance : IERC20(token).balanceOf(address(this));
+        uint256 outstanding = s.totalCommitted[token] - credits.recognized;
+        if (balance < outstanding + amount) revert InsufficientFunds();
     }
 
     /**
@@ -300,7 +324,10 @@ contract PaymentManager is IPaymentManager, Initializable, OwnableUpgradeable, R
         }
 
         dist.finalized = true;
+        ClaimCredits storage credits = _credits(s, dist.payoutToken);
+        if (dist.creditVersion == credits.version) credits.recognized -= dist.creditedClaims;
         s.totalCommitted[dist.payoutToken] -= dist.totalAmount;
+        credits.expectedGross = s.totalCommitted[dist.payoutToken];
         uint256 unclaimed = dist.totalAmount - dist.totalClaimed;
 
         // Return unclaimed funds to owner (executor)
@@ -350,13 +377,11 @@ contract PaymentManager is IPaymentManager, Initializable, OwnableUpgradeable, R
 
         Layout storage s = _layout();
 
-        // Ensure we don't withdraw funds committed to active distributions
+        _requireAvailable(s, _credits(s, token), token, amount);
         if (token == address(0)) {
-            if (address(this).balance < s.totalCommitted[address(0)] + amount) revert InsufficientFunds();
             (bool success,) = to.call{value: amount}("");
             if (!success) revert TransferFailed();
         } else {
-            if (IERC20(token).balanceOf(address(this)) < s.totalCommitted[token] + amount) revert InsufficientFunds();
             IERC20(token).safeTransfer(to, amount);
         }
 

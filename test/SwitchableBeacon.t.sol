@@ -34,6 +34,12 @@ contract SwitchableBeaconTest is Test {
 
     // ============ Constructor State Tests ============
 
+    function testMirrorRejectsSelfAndPreservesImplementation() public {
+        vm.expectRevert(SwitchableBeacon.NotContract.selector);
+        switchableBeacon.setMirror(address(switchableBeacon));
+        assertEq(switchableBeacon.implementation(), address(implV1));
+    }
+
     function testConstructorSetsInitialState() public {
         assertEq(switchableBeacon.owner(), owner);
         assertEq(switchableBeacon.pendingOwner(), address(0));
@@ -302,7 +308,7 @@ contract SwitchableBeaconTest is Test {
     function testSetMirrorRevertsOnBrokenBeacon() public {
         MockBrokenBeacon brokenBeacon = new MockBrokenBeacon();
 
-        vm.expectRevert(SwitchableBeacon.ImplNotSet.selector);
+        vm.expectRevert(SwitchableBeacon.UnapprovedMirror.selector);
         switchableBeacon.setMirror(address(brokenBeacon));
     }
 

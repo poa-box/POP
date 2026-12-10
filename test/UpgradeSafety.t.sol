@@ -13,6 +13,7 @@ import {HybridVoting} from "../src/HybridVoting.sol";
 import {DirectDemocracyVoting} from "../src/DirectDemocracyVoting.sol";
 import {ParticipationToken} from "../src/ParticipationToken.sol";
 import {QuickJoin} from "../src/QuickJoin.sol";
+import {TaskPerm} from "../src/libs/TaskPerm.sol";
 import {TaskManager} from "../src/TaskManager.sol";
 import {EducationHub} from "../src/EducationHub.sol";
 import {PaymentManager} from "../src/PaymentManager.sol";
@@ -269,6 +270,7 @@ contract UpgradeSafetyTest is Test {
         vm.prank(exec);
         tm.setConfig(TaskManager.ConfigKey.ORGANIZER_HAT_ALLOWED, abi.encode(organizerHat, true));
 
+        authority.setMask(creatorHat, bytes32(0), TaskPerm.BUDGET);
         vm.prank(creator);
         bytes32 pid = tm.createProject(
             TaskManager.BootstrapProjectConfig({

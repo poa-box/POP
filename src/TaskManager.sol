@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 /*──────── OpenZeppelin Upgradeables ────────*/
 import {Initializable} from "@openzeppelin-contracts-upgradeable/contracts/proxy/utils/Initializable.sol";
 import {ContextUpgradeable} from "@openzeppelin-contracts-upgradeable/contracts/utils/ContextUpgradeable.sol";
+import {Math} from "@openzeppelin/contracts/utils/math/Math.sol";
 import {IERC20} from "@openzeppelin/contracts/token/ERC20/IERC20.sol";
 import {SafeERC20} from "@openzeppelin/contracts/token/ERC20/utils/SafeERC20.sol";
 
@@ -21,6 +22,7 @@ import {AccessV2PermKeys} from "./libs/AccessV2PermKeys.sol";
 /*────────── External Interfaces ──────────*/
 interface IParticipationToken is IERC20 {
     function mint(address, uint256) external;
+    function issuanceLimits() external view returns (uint256, uint256, uint256);
 }
 
 /*────────────────────── Contract ───────────────────────*/
@@ -70,6 +72,10 @@ contract TaskManager is Initializable, ContextUpgradeable {
     error FoldersRootStale(bytes32 expected, bytes32 actual);
     /// @notice Non-zero absolute deadline supplied at task creation must be in the future.
     error InvalidDeadline();
+    error BountyAccountingPending();
+    error BudgetApprovalRequired();
+    event ProjectBountyFundingSet(bytes32 indexed project, address indexed token, uint256 allocation);
+    event BountyAccountingReconciled(uint256 nextTaskId, bool complete);
 
     /*──────── Constants ─────*/
     bytes4 public constant MODULE_ID = 0x54534b32; // "TSK2"
@@ -184,6 +190,19 @@ contract TaskManager is Initializable, ContextUpgradeable {
         address configAdmin;
         // Required MembershipAuthority; zero means an inactive, unmigrated module.
         address membershipAuthority;
+        mapping(address => uint256) bountyReserved;
+        mapping(bytes32 => uint256) openTasks;
+        mapping(bytes32 => bool) approvedShareBudget;
+        mapping(bytes32 => mapping(address => bool)) approvedBountyBudget;
+        uint48 bountyMigrationCursor;
+        uint48 bountyMigrationEnd;
+        bool bountyAccountingReady;
+        mapping(bytes32 => mapping(address => uint256)) projectFunding;
+        mapping(bytes32 => mapping(address => uint256)) projectReserved;
+        mapping(address => uint256) totalFunding;
+        mapping(bytes32 => uint256) fundedTokens;
+        // Sum of max(allocated, committed) across projects, including unallocated legacy commitments.
+        mapping(address => uint256) requiredBacking;
     }
 
     bytes32 private constant _STORAGE_SLOT = keccak256("poa.taskmanager.storage");
@@ -303,6 +322,7 @@ contract TaskManager is Initializable, ContextUpgradeable {
         Layout storage l = _layout();
         l.token = IParticipationToken(tokenAddress);
         l.executor = executorAddress;
+        l.bountyAccountingReady = true;
         l.deployer = deployerAddress; // Can be address(0) if bootstrap not needed
 
         // Initialize creator subject IDs; authority wiring follows in the deployment transaction.
@@ -384,7 +404,14 @@ contract TaskManager is Initializable, ContextUpgradeable {
             p.assignHats,
             _msgSender()
         );
-        _initBountyBudgets(projectId, p.bountyTokens, p.bountyCaps);
+        Layout storage l = _layout();
+        if (_msgSender() == l.executor || TaskPerm.has(_permMask(_msgSender(), projectId), TaskPerm.BUDGET)) {
+            l.approvedShareBudget[projectId] = true;
+            _initBountyBudgets(projectId, p.bountyTokens, p.bountyCaps);
+        } else if (p.cap != 0 || p.bountyTokens.length != 0 || p.bountyCaps.length != 0) {
+            revert BudgetApprovalRequired();
+        }
+        // A creator can open an unfunded project. Governance or a budget editor activates its budgets.
     }
 
     function _createProjectCore(
@@ -434,6 +461,7 @@ contract TaskManager is Initializable, ContextUpgradeable {
         for (uint256 i; i < bountyTokens.length;) {
             bountyTokens[i].requireNonZeroAddress();
             ValidationLib.requireValidCapAmount(bountyCaps[i]);
+            _layout().approvedBountyBudget[projectId][bountyTokens[i]] = true;
             p.bountyBudgets[bountyTokens[i]].cap = uint128(bountyCaps[i]);
             emit BountyCapSet(projectId, bountyTokens[i], 0, bountyCaps[i]);
             unchecked {
@@ -443,17 +471,20 @@ contract TaskManager is Initializable, ContextUpgradeable {
     }
 
     /**
-     * @notice Delete a project and clear every hat's project-specific permission entries.
-     * @dev Permission: creator hat or executor. Does not reclaim spent participation tokens
-     *      already minted by completed tasks; only erases project state and per-hat overrides.
+     * @notice Delete a project after its tasks settle and its bounty allocations are released.
+     * @dev The executor or a project creator with explicit budget authority may delete it.
      * @param pid Project ID to delete.
      */
     function deleteProject(bytes32 pid) external {
         _requireCreator();
+        _requireBudgetEditor(pid);
         Layout storage l = _layout();
         Project storage p = l._projects[pid];
         if (!p.exists) revert NotFound();
 
+        if (!l.bountyAccountingReady || l.openTasks[pid] != 0 || l.fundedTokens[pid] != 0) {
+            revert BountyAccountingPending();
+        }
         delete l._projects[pid];
         emit ProjectDeleted(pid);
     }
@@ -487,6 +518,7 @@ contract TaskManager is Initializable, ContextUpgradeable {
                 projects[i].assignHats,
                 address(0) // No default manager - use explicit managers array
             );
+            l.approvedShareBudget[projectIds[i]] = true;
             _initBountyBudgets(projectIds[i], projects[i].bountyTokens, projects[i].bountyCaps);
             unchecked {
                 ++i;
@@ -599,24 +631,27 @@ contract TaskManager is Initializable, ContextUpgradeable {
     ) internal returns (uint48 id) {
         Layout storage l = _layout();
         ValidationLib.requireValidTitle(title);
-        ValidationLib.requireValidPayout96(payout);
+        _checkAward(l, payout);
         ValidationLib.requireValidBountyConfig(bountyToken, bountyPayout);
 
         Project storage p = l._projects[pid];
         if (!p.exists) revert NotFound();
 
         // Update participation token budget (PT cap: 0 = unlimited, since PT is minted)
+        if (!l.approvedShareBudget[pid]) revert BudgetApprovalRequired();
         uint256 newSpent = p.spent + payout;
-        if (newSpent > type(uint128).max) revert BudgetLib.BudgetExceeded();
-        if (p.cap != 0 && newSpent > p.cap) revert BudgetLib.BudgetExceeded();
+        if (newSpent > type(uint128).max || (p.cap != 0 && newSpent > p.cap)) revert BudgetLib.BudgetExceeded();
         p.spent = uint128(newSpent);
 
         // Check bounty budget (BudgetLib: cap 0 = DISABLED, must be explicitly enabled)
         if (bountyToken != address(0) && bountyPayout > 0) {
             BudgetLib.Budget storage bb = p.bountyBudgets[bountyToken];
             bb.addSpent(bountyPayout);
+            _reserveBounty(l, pid, bountyToken, bountyPayout);
         }
 
+        if (!l.bountyAccountingReady) revert BountyAccountingPending();
+        ++l.openTasks[pid];
         id = l.nextTaskId++;
         l._tasks[id] = Task({
             projectId: pid,
@@ -690,7 +725,7 @@ contract TaskManager is Initializable, ContextUpgradeable {
         }
 
         ValidationLib.requireValidTitle(newTitle);
-        ValidationLib.requireValidPayout96(newPayout);
+        _checkAward(l, newPayout);
         ValidationLib.requireValidBountyConfig(newBountyToken, newBountyPayout);
 
         Project storage p = l._projects[pid];
@@ -698,18 +733,21 @@ contract TaskManager is Initializable, ContextUpgradeable {
         // Update participation token budget
         // PT cap: 0 = unlimited (minted tokens)
         uint256 tentative = p.spent - t.payout + newPayout;
-        if (p.cap != 0 && tentative > p.cap) revert BudgetLib.BudgetExceeded();
+        if (!l.approvedShareBudget[pid]) revert BudgetApprovalRequired();
+        if (tentative > type(uint128).max || (p.cap != 0 && tentative > p.cap)) revert BudgetLib.BudgetExceeded();
         p.spent = uint128(tentative);
 
         // Update bounty budgets
         if (t.bountyToken != address(0) && t.bountyPayout > 0) {
             BudgetLib.Budget storage oldB = p.bountyBudgets[t.bountyToken];
             oldB.subtractSpent(t.bountyPayout);
+            _releaseBounty(l, pid, t.bountyToken, t.bountyPayout);
         }
 
         if (newBountyToken != address(0) && newBountyPayout > 0) {
             BudgetLib.Budget storage newB = p.bountyBudgets[newBountyToken];
             newB.addSpent(newBountyPayout);
+            _reserveBounty(l, pid, newBountyToken, newBountyPayout);
         }
 
         // Update task
@@ -784,6 +822,7 @@ contract TaskManager is Initializable, ContextUpgradeable {
             revert BadStatus();
         }
 
+        _requireBacked(l, t);
         t.status = Status.CLAIMED;
         t.claimer = _msgSender();
         emit TaskClaimed(id, _msgSender());
@@ -814,6 +853,7 @@ contract TaskManager is Initializable, ContextUpgradeable {
             revert BadStatus();
         }
 
+        _requireBacked(l, t);
         t.status = Status.CLAIMED;
         t.claimer = assignee;
         emit TaskAssigned(id, assignee, _msgSender());
@@ -876,7 +916,7 @@ contract TaskManager is Initializable, ContextUpgradeable {
      * @notice Approve a SUBMITTED task: mint participation tokens to the claimer and
      *         transfer the bounty (if any).
      * @dev Permission: REVIEW on the project. If the caller is the claimer themself,
-     *      they additionally need SELF_REVIEW unless they are a project manager / executor.
+     *      a project manager needs a different reviewer; other members require explicit SELF_REVIEW.
      * @param id Task ID.
      */
     function completeTask(uint256 id) external {
@@ -886,20 +926,31 @@ contract TaskManager is Initializable, ContextUpgradeable {
         Task storage t = _task(l, id);
         if (t.status != Status.SUBMITTED) revert BadStatus();
 
-        // Self-review: if caller is the claimer, require SELF_REVIEW permission or PM/executor
+        // Manager-linked awards require an independent reviewer.
         address sender = _msgSender();
-        if (t.claimer == sender && !_isPM(pid, sender)) {
+        if (!l.approvedShareBudget[pid] || !l._projects[pid].exists) revert BudgetApprovalRequired();
+        if (t.claimer == sender && sender != l.executor) {
+            if (_isPM(pid, sender)) revert SelfReviewNotAllowed();
             if (!TaskPerm.has(_permMask(sender, pid), TaskPerm.SELF_REVIEW)) {
                 revert SelfReviewNotAllowed();
             }
         }
 
+        if (!l.bountyAccountingReady) revert BountyAccountingPending();
+        --l.openTasks[pid];
         t.status = Status.COMPLETED;
         l.token.mint(t.claimer, uint256(t.payout));
 
         // Transfer bounty token if set
         if (t.bountyToken != address(0) && t.bountyPayout > 0) {
+            if (!l.approvedBountyBudget[pid][t.bountyToken]) revert BudgetApprovalRequired();
+            _requireBacked(l, t);
+            _releaseBounty(l, pid, t.bountyToken, t.bountyPayout);
+            _setFunding(l, pid, t.bountyToken, l.projectFunding[pid][t.bountyToken] - t.bountyPayout);
             IERC20(t.bountyToken).safeTransfer(t.claimer, uint256(t.bountyPayout));
+            if (IERC20(t.bountyToken).balanceOf(address(this)) < l.requiredBacking[t.bountyToken]) {
+                revert BudgetLib.BudgetExceeded();
+            }
         }
 
         emit TaskCompleted(id, _msgSender());
@@ -950,8 +1001,11 @@ contract TaskManager is Initializable, ContextUpgradeable {
         if (t.bountyToken != address(0) && t.bountyPayout > 0) {
             BudgetLib.Budget storage bb = p.bountyBudgets[t.bountyToken];
             bb.subtractSpent(t.bountyPayout);
+            _releaseBounty(l, t.projectId, t.bountyToken, t.bountyPayout);
         }
 
+        if (!l.bountyAccountingReady) revert BountyAccountingPending();
+        --l.openTasks[t.projectId];
         t.status = Status.CANCELLED;
         t.claimer = address(0);
 
@@ -974,6 +1028,7 @@ contract TaskManager is Initializable, ContextUpgradeable {
      * @param applicationHash IPFS CID of the application/submission payload.
      */
     function applyForTask(uint256 id, bytes32 applicationHash) external {
+        _requireBacked(_layout(), _layout()._tasks[id]);
         _requireCanClaim(id);
         Layout storage l = _layout();
         Task storage t = _task(l, id);
@@ -1015,6 +1070,7 @@ contract TaskManager is Initializable, ContextUpgradeable {
         }
         if (l.taskApplications[id][applicant] == bytes32(0)) revert NotApplicant();
 
+        _requireBacked(l, t);
         t.status = Status.CLAIMED;
         t.claimer = applicant;
         delete l.taskApplicants[id];
@@ -1084,24 +1140,28 @@ contract TaskManager is Initializable, ContextUpgradeable {
 
         // Validation
         ValidationLib.requireValidTitle(title);
-        ValidationLib.requireValidPayout96(payout);
+        _checkAward(l, payout);
         ValidationLib.requireValidBountyConfig(bountyToken, bountyPayout);
 
         Project storage p = l._projects[pid];
         if (!p.exists) revert NotFound();
 
         // PT cap: 0 = unlimited (minted tokens)
+        if (!l.approvedShareBudget[pid]) revert BudgetApprovalRequired();
         uint256 newSpent = p.spent + payout;
-        if (p.cap != 0 && newSpent > p.cap) revert BudgetLib.BudgetExceeded();
+        if (newSpent > type(uint128).max || (p.cap != 0 && newSpent > p.cap)) revert BudgetLib.BudgetExceeded();
         p.spent = uint128(newSpent);
 
         // Check bounty budget (BudgetLib: cap 0 = DISABLED, must be explicitly enabled)
         if (bountyToken != address(0) && bountyPayout > 0) {
             BudgetLib.Budget storage bb = p.bountyBudgets[bountyToken];
             bb.addSpent(bountyPayout);
+            _reserveBounty(l, pid, bountyToken, bountyPayout);
         }
 
         // Create and assign task in one go
+        if (!l.bountyAccountingReady) revert BountyAccountingPending();
+        ++l.openTasks[pid];
         taskId = l.nextTaskId++;
         l._tasks[taskId] = Task({
             projectId: pid,
@@ -1274,6 +1334,7 @@ contract TaskManager is Initializable, ContextUpgradeable {
                 BudgetLib.Budget storage b = p.bountyBudgets[token];
                 ValidationLib.requireValidCap(newCap, b.spent);
                 uint256 oldCap = b.cap;
+                l.approvedBountyBudget[pid][token] = true;
                 b.cap = uint128(newCap);
                 emit BountyCapSet(pid, token, oldCap, newCap);
             } else if (key == ConfigKey.PROJECT_MANAGER) {
@@ -1288,6 +1349,7 @@ contract TaskManager is Initializable, ContextUpgradeable {
                 ValidationLib.requireValidCapAmount(newCap);
                 ValidationLib.requireValidCap(newCap, p.spent);
                 uint256 old = p.cap;
+                l.approvedShareBudget[pid] = true;
                 p.cap = uint128(newCap);
                 emit ProjectCapUpdated(pid, old, newCap);
             }
@@ -1300,6 +1362,116 @@ contract TaskManager is Initializable, ContextUpgradeable {
         if (authority == address(0)) revert ValidationLib.ZeroAddress();
         _layout().membershipAuthority = authority;
         emit MembershipAuthoritySet(authority);
+    }
+
+    /// @notice Rebuild open-task counts and bounty liabilities after an implementation upgrade.
+    /// Each call scans at most limit tasks. Creation, cancellation and settlement resume when the scan completes.
+    function reconcileBountyReserves(uint48 limit) external {
+        Layout storage l = _layout();
+        if (l.bountyAccountingReady) return;
+        uint48 end = l.bountyMigrationEnd;
+        if (end == 0) l.bountyMigrationEnd = end = l.nextTaskId;
+        uint48 cursor = l.bountyMigrationCursor;
+        uint48 stop = cursor + (limit > end - cursor ? end - cursor : limit);
+        while (cursor < stop) {
+            Task storage t = l._tasks[cursor++];
+            if (t.status != Status.COMPLETED && t.status != Status.CANCELLED && l._projects[t.projectId].exists) {
+                if (t.bountyPayout != 0) {
+                    _setReserved(
+                        l, t.projectId, t.bountyToken, l.projectReserved[t.projectId][t.bountyToken] + t.bountyPayout
+                    );
+                }
+                ++l.openTasks[t.projectId];
+            }
+        }
+        l.bountyMigrationCursor = cursor;
+        if (cursor == end) l.bountyAccountingReady = true;
+        emit BountyAccountingReconciled(cursor, l.bountyAccountingReady);
+    }
+
+    function bountyReserves(address token) external view returns (uint256 reserved, bool reconciled) {
+        Layout storage l = _layout();
+        return (l.bountyReserved[token], l.bountyAccountingReady);
+    }
+
+    /// @notice Allocate deposited treasury tokens to one project. Open commitments cannot be withdrawn.
+    function setProjectBountyFunding(bytes32 pid, address token, uint256 amount) external {
+        _requireExecutor();
+        Layout storage l = _layout();
+        if (!l.bountyAccountingReady) revert BountyAccountingPending();
+        if (!l._projects[pid].exists || !l.approvedBountyBudget[pid][token]) revert BudgetApprovalRequired();
+        if (amount < l.projectReserved[pid][token]) revert BudgetLib.BudgetExceeded();
+        uint256 previous = l.projectFunding[pid][token];
+        _setFunding(l, pid, token, amount);
+        // A shortfall can be cured by releasing unused allocations. Any increase needs full backing.
+        if (amount > previous && IERC20(token).balanceOf(address(this)) < l.requiredBacking[token]) {
+            revert BudgetLib.BudgetExceeded();
+        }
+    }
+
+    function projectBountyFunding(bytes32 pid, address token)
+        external
+        view
+        returns (uint256 allocated, uint256 committed, uint256 allProjectsAllocated)
+    {
+        Layout storage l = _layout();
+        return (l.projectFunding[pid][token], l.projectReserved[pid][token], l.totalFunding[token]);
+    }
+
+    function _setFunding(Layout storage l, bytes32 pid, address token, uint256 amount) private {
+        uint256 prior = l.projectFunding[pid][token];
+        if (prior == 0 && amount > 0) ++l.fundedTokens[pid];
+        if (prior > 0 && amount == 0) --l.fundedTokens[pid];
+        uint256 committed = l.projectReserved[pid][token];
+        l.requiredBacking[token] = l.requiredBacking[token] - Math.max(prior, committed) + Math.max(amount, committed);
+        l.projectFunding[pid][token] = amount;
+        l.totalFunding[token] = l.totalFunding[token] - prior + amount;
+        emit ProjectBountyFundingSet(pid, token, amount);
+    }
+
+    function _requireBacked(Layout storage l, Task storage t) private view {
+        if (t.bountyPayout == 0) return;
+        if (!l.bountyAccountingReady) revert BountyAccountingPending();
+        if (
+            !l.approvedBountyBudget[t.projectId][t.bountyToken]
+                || l.projectFunding[t.projectId][t.bountyToken] < l.projectReserved[t.projectId][t.bountyToken]
+                || IERC20(t.bountyToken).balanceOf(address(this)) < l.requiredBacking[t.bountyToken]
+        ) {
+            revert BudgetLib.BudgetExceeded();
+        }
+    }
+
+    function _checkAward(Layout storage l, uint256 payout) private view {
+        ValidationLib.requireValidPayout96(payout);
+        (, uint256 maxAward,) = l.token.issuanceLimits();
+        if (payout > maxAward) revert BudgetLib.BudgetExceeded();
+    }
+
+    function _reserveBounty(Layout storage l, bytes32 pid, address token, uint256 amount) private {
+        if (!l.bountyAccountingReady) revert BountyAccountingPending();
+        if (!l.approvedBountyBudget[pid][token]) revert BudgetApprovalRequired();
+        uint256 committed = l.projectReserved[pid][token] + amount;
+        // Deployment can stage initial tasks before the fresh treasury receives funds.
+        // All ordinary issuance and claim paths require the project allocation to cover them.
+        if (
+            _msgSender() != l.deployer
+                && (committed > l.projectFunding[pid][token]
+                    || IERC20(token).balanceOf(address(this)) < l.requiredBacking[token])
+        ) revert BudgetLib.BudgetExceeded();
+        _setReserved(l, pid, token, committed);
+    }
+
+    function _releaseBounty(Layout storage l, bytes32 pid, address token, uint256 amount) private {
+        if (!l.bountyAccountingReady) revert BountyAccountingPending();
+        _setReserved(l, pid, token, l.projectReserved[pid][token] - amount);
+    }
+
+    function _setReserved(Layout storage l, bytes32 pid, address token, uint256 amount) private {
+        uint256 prior = l.projectReserved[pid][token];
+        uint256 funded = l.projectFunding[pid][token];
+        l.requiredBacking[token] = l.requiredBacking[token] - Math.max(prior, funded) + Math.max(amount, funded);
+        l.projectReserved[pid][token] = amount;
+        l.bountyReserved[token] = l.bountyReserved[token] - prior + amount;
     }
 
     /*──────── Folders ─────────*/

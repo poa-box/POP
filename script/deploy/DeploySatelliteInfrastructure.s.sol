@@ -8,6 +8,8 @@ import "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
 // Infrastructure
 import {PoaManager} from "../../src/PoaManager.sol";
 import {ImplementationRegistry} from "../../src/ImplementationRegistry.sol";
+import {ProtocolCustody} from "../helpers/ProtocolCustody.sol";
+import {ProtocolTimelock} from "../../src/ProtocolTimelock.sol";
 import {PoaManagerSatellite} from "../../src/crosschain/PoaManagerSatellite.sol";
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
 
@@ -81,6 +83,16 @@ contract DeploySatelliteInfrastructure is Script {
 
         // 7. Transfer PoaManager ownership to Satellite
         pm.transferOwnership(address(satellite));
+        address controller = vm.envAddress("SATELLITE_TIMELOCK");
+        ProtocolCustody.verify(
+            controller,
+            vm.envAddress("SATELLITE_PROPOSER"),
+            vm.envAddress("SATELLITE_CANCELLER"),
+            vm.envUint("SATELLITE_DELAY"),
+            vm.envBytes32("SATELLITE_TIMELOCK_RUNTIME_HASH")
+        );
+        satellite.transferOwnership(controller);
+        console.log("Local controller must accept ownership:", controller);
 
         vm.stopBroadcast();
 

@@ -499,11 +499,14 @@ contract AccessV2DifferentialsGnosisForkTest is Test {
         string[] memory names = new string[](1);
         names[0] = "AdoptedRole";
         uint32[] memory mm = new uint32[](1);
+        vm.prank(ORG1_EXECUTOR);
         auth.seedSubjects(subs, kinds, names, mm);
         // Grant + accept membership for `member`.
+        vm.prank(ORG1_EXECUTOR);
         auth.setRule(ORG1_ROLEHAT0, member, AccessV2Types.RuleKind.Grant, false);
         address[] memory us = new address[](1);
         us[0] = member;
+        vm.prank(ORG1_EXECUTOR);
         auth.seedMemberships(subs, us);
         assertTrue(auth.isMember(ORG1_ROLEHAT0, member), "authority seeded member");
 
@@ -644,10 +647,11 @@ contract AccessV2DifferentialsGnosisForkTest is Test {
         seed.permWords = new uint256[](0);
         MembershipAuthority impl = new MembershipAuthority();
         IMembershipAuthority.InitConfig memory cfg =
-            IMembershipAuthority.InitConfig({executor: address(this), paymasterHub: hub, orgId: ORG1, seed: seed});
+            IMembershipAuthority.InitConfig({executor: ORG1_EXECUTOR, paymasterHub: hub, orgId: ORG1, seed: seed});
         a = MembershipAuthority(
             address(new ERC1967Proxy(address(impl), abi.encodeCall(MembershipAuthority.initialize, (cfg))))
         );
+        vm.prank(ORG1_EXECUTOR);
         a.setPaused(false);
     }
 }

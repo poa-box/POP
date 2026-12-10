@@ -21,6 +21,10 @@ interface IPasskeyAccountFactoryConfig {
     function getGlobalConfig() external view returns (GlobalConfig memory);
 }
 
+interface IPasskeyRecoveryManager {
+    function walletRecoveryEpoch(address beacon) external view returns (bytes32 format, uint256 epoch);
+}
+
 /*──────────────────── Libraries ────────────────────────────────────*/
 import {WebAuthnLib} from "./libs/WebAuthnLib.sol";
 import {P256Verifier} from "./libs/P256Verifier.sol";
@@ -60,6 +64,17 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
     /// @notice Module identifier
     bytes4 public constant MODULE_ID = bytes4(keccak256("PasskeyAccount"));
 
+    uint48 public constant MAX_RECOVERY_DELAY = 365 days;
+    bytes32 private constant _CREDENTIAL_PROOF_TYPEHASH = keccak256(
+        "PasskeyCredentialProof(uint256 chainId,address account,bytes32 credentialId,bytes32 publicKeyX,bytes32 publicKeyY,uint256 generation)"
+    );
+    bytes32 private constant _RECOVERY_EPOCH_FORMAT = keccak256("poa.recovery.epoch.v1");
+    bytes32 private constant _BEACON_SLOT = bytes32(uint256(keccak256("eip1967.proxy.beacon")) - 1);
+    /// @custom:oz-upgrades-unsafe-allow state-variable-immutable
+    address private immutable _recoveryImplementation = address(this);
+
+    error RecoveryDelayTooLong();
+
     /*──────────────────────── ERC-7201 Storage ──────────────────────────*/
 
     /// @custom:storage-location erc7201:poa.passkeyaccount.storage
@@ -74,7 +89,7 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
         // Passkey credentials
         mapping(bytes32 => PasskeyCredential) credentials;
         bytes32[] credentialIds;
-        // Legacy single-guardian recovery fields (INERT — kept for storage-layout compatibility)
+        // Legacy guardian and recovery fields. Only recoveryDelay and recoveryRequests remain in use.
         address guardian;
         uint48 recoveryDelay;
         mapping(bytes32 => RecoveryRequest) recoveryRequests;
@@ -87,6 +102,15 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
         // proposalId = keccak256(credentialId, pubKeyX, pubKeyY)
         mapping(bytes32 => uint256) recoveryApprovals;
         mapping(bytes32 => mapping(address => bool)) recoveryApprovedBy;
+        // A6: legacy approval keys and pending requests are outside every live policy version.
+        uint256 recoveryPolicyChanges;
+        mapping(bytes32 => uint256) recoveryRequestVersions;
+        mapping(uint256 => bytes32[]) pendingRecoveriesByVersion;
+        mapping(bytes32 => uint256) pendingRecoveryIndexes;
+        mapping(bytes32 => uint256) recoveryApprovalRounds;
+        mapping(bytes32 => bool) credentialProven;
+        uint256 announcedRecoveryVersion;
+        mapping(bytes32 => uint256) credentialGeneration;
     }
 
     bytes32 private constant _STORAGE_SLOT = keccak256("poa.passkeyaccount.storage");
@@ -152,6 +176,7 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
     function initialize(address factory_, bytes32 credentialId, bytes32 pubKeyX, bytes32 pubKeyY) external initializer {
         if (factory_ == address(0)) revert ZeroAddress();
         if (pubKeyX == bytes32(0) || pubKeyY == bytes32(0)) revert InvalidSignature();
+        if (!P256Verifier.isValidPublicKey(pubKeyX, pubKeyY)) revert InvalidPublicKey();
 
         Layout storage l = _layout();
 
@@ -238,6 +263,7 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
 
         // Update signCount
         cred.signCount = newSignCount;
+        l.credentialProven[credentialId] = true;
 
         return 0;
     }
@@ -247,6 +273,7 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
     /// @inheritdoc IPasskeyAccount
     function addCredential(bytes32 credentialId, bytes32 pubKeyX, bytes32 pubKeyY) external override onlySelf {
         if (pubKeyX == bytes32(0) || pubKeyY == bytes32(0)) revert InvalidSignature();
+        if (!P256Verifier.isValidPublicKey(pubKeyX, pubKeyY)) revert InvalidPublicKey();
         Layout storage l = _layout();
 
         // Check if credential already exists
@@ -265,8 +292,39 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
             publicKeyX: pubKeyX, publicKeyY: pubKeyY, createdAt: uint64(block.timestamp), signCount: 0, active: true
         });
         l.credentialIds.push(credentialId);
+        ++l.credentialGeneration[credentialId];
 
         emit CredentialAdded(credentialId, uint64(block.timestamp));
+    }
+
+    /// @notice Record proof that the active credential can sign for this account before rotating keys.
+    function proveCredential(bytes32 credentialId, WebAuthnLib.WebAuthnAuth calldata auth) external onlySelf {
+        Layout storage l = _layout();
+        PasskeyCredential storage cred = l.credentials[credentialId];
+        if (!cred.active) revert InvalidSignature();
+        if (!P256Verifier.isValidPublicKey(cred.publicKeyX, cred.publicKeyY)) revert InvalidPublicKey();
+        (bool valid, uint32 newSignCount) = WebAuthnLib.verifyWithSignCount(
+            auth, credentialProofChallenge(credentialId), cred.publicKeyX, cred.publicKeyY, false, cred.signCount
+        );
+        if (!valid) revert InvalidSignature();
+        cred.signCount = newSignCount;
+        l.credentialProven[credentialId] = true;
+    }
+
+    function credentialProofChallenge(bytes32 credentialId) public view returns (bytes32) {
+        Layout storage l = _layout();
+        PasskeyCredential storage cred = l.credentials[credentialId];
+        return keccak256(
+            abi.encode(
+                _CREDENTIAL_PROOF_TYPEHASH,
+                block.chainid,
+                address(this),
+                credentialId,
+                cred.publicKeyX,
+                cred.publicKeyY,
+                l.credentialGeneration[credentialId]
+            )
+        );
     }
 
     /// @inheritdoc IPasskeyAccount
@@ -283,11 +341,14 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
             revert CredentialNotFound();
         }
 
+        if (cred.active) _requireOtherActiveCredential(l, credentialId);
+
         // Remove from array
         _removeCredentialFromArray(credentialId);
 
         // Delete credential
         delete l.credentials[credentialId];
+        delete l.credentialProven[credentialId];
 
         emit CredentialRemoved(credentialId);
     }
@@ -301,6 +362,7 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
             revert CredentialNotFound();
         }
 
+        if (!active && cred.active) _requireOtherActiveCredential(l, credentialId);
         cred.active = active;
         emit CredentialStatusChanged(credentialId, active);
     }
@@ -315,6 +377,7 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
 
         l.isGuardianMap[newGuardian] = true;
         l.guardians.push(newGuardian);
+        _advanceRecoveryPolicy(l);
 
         emit GuardianAdded(newGuardian);
     }
@@ -326,6 +389,7 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
 
         l.isGuardianMap[oldGuardian] = false;
         _removeGuardianFromArray(oldGuardian);
+        _advanceRecoveryPolicy(l);
 
         emit GuardianRemoved(oldGuardian);
 
@@ -347,6 +411,7 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
 
         uint256 oldThreshold = l.recoveryThreshold;
         l.recoveryThreshold = newThreshold;
+        if (oldThreshold != newThreshold) _advanceRecoveryPolicy(l);
 
         emit RecoveryThresholdUpdated(oldThreshold, newThreshold);
     }
@@ -356,9 +421,12 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
         Layout storage l = _layout();
         uint48 oldDelay = l.recoveryDelay;
 
+        if (newDelay > MAX_RECOVERY_DELAY) revert RecoveryDelayTooLong();
+
         // Enforce minimum delay
         l.recoveryDelay = newDelay < MIN_RECOVERY_DELAY ? MIN_RECOVERY_DELAY : newDelay;
 
+        if (oldDelay != l.recoveryDelay) _advanceRecoveryPolicy(l);
         emit RecoveryDelayUpdated(oldDelay, l.recoveryDelay);
     }
 
@@ -384,8 +452,9 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
         Layout storage l = _layout();
 
         // Recovery must be enabled: a non-zero threshold and at least that many guardians.
+        uint256 version = syncRecoveryPolicy();
         uint256 threshold = l.recoveryThreshold;
-        if (threshold == 0) revert RecoveryDisabled();
+        if (version == 0 || threshold == 0) revert RecoveryDisabled();
 
         // H-04 hardening: staged recovery key must be a valid on-curve P-256 point.
         if (!P256Verifier.isValidPublicKey(pubKeyX, pubKeyY)) revert InvalidPublicKey();
@@ -393,36 +462,28 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
         // New credential must not already exist.
         if (l.credentials[credentialId].createdAt != 0) revert CredentialExists();
 
-        bytes32 proposalId = keccak256(abi.encodePacked(credentialId, pubKeyX, pubKeyY));
+        bytes32 proposalId = computeRecoveryProposalId(credentialId, pubKeyX, pubKeyY);
 
-        // A guardian cannot approve the same proposal twice to fake quorum.
-        if (l.recoveryApprovedBy[proposalId][msg.sender]) revert AlreadyApproved();
-        l.recoveryApprovedBy[proposalId][msg.sender] = true;
+        (bytes32 roundBase, bytes32 approvalKey) = _recoveryApprovalKey(l, proposalId, version);
+        if (l.recoveryApprovedBy[approvalKey][msg.sender]) revert AlreadyApproved();
+        l.recoveryApprovedBy[approvalKey][msg.sender] = true;
 
-        uint256 approvals = l.recoveryApprovals[proposalId] + 1;
-        l.recoveryApprovals[proposalId] = approvals;
-
+        uint256 approvals = ++l.recoveryApprovals[approvalKey];
         emit RecoveryApproved(proposalId, msg.sender, approvals);
-
-        // Not yet at quorum — wait for more distinct guardian approvals.
         if (approvals < threshold) return;
 
-        // Quorum reached: stage the recovery request with the delay timer.
-        bytes32 recoveryId = keccak256(abi.encodePacked(proposalId, block.timestamp));
-
-        // Defensive: an identical proposal already staged in the same block is a no-op re-stage.
-        if (l.recoveryRequests[recoveryId].executeAfter != 0) revert RecoveryAlreadyPending();
-
-        uint48 executeAfter = uint48(block.timestamp) + l.recoveryDelay;
-
+        bytes32 recoveryId = keccak256(abi.encode(approvalKey));
+        uint256 scheduled = block.timestamp + _effectiveRecoveryDelay(l.recoveryDelay);
+        if (scheduled > type(uint48).max) revert RecoveryDelayTooLong();
+        uint48 executeAfter = uint48(scheduled);
         l.recoveryRequests[recoveryId] = RecoveryRequest({
             credentialId: credentialId, pubKeyX: pubKeyX, pubKeyY: pubKeyY, executeAfter: executeAfter, cancelled: false
         });
-        l.pendingRecoveryIds.push(recoveryId);
-
-        // Clear the approval accounting for this proposal so a future recovery for the same
-        // (credentialId, pubKeyX, pubKeyY) starts fresh.
-        _clearRecoveryApprovals(proposalId);
+        l.recoveryRequestVersions[recoveryId] = version;
+        bytes32[] storage pending = l.pendingRecoveriesByVersion[version];
+        l.pendingRecoveryIndexes[recoveryId] = pending.length;
+        pending.push(recoveryId);
+        ++l.recoveryApprovalRounds[roundBase];
 
         emit RecoveryInitiated(recoveryId, credentialId, msg.sender, executeAfter);
     }
@@ -432,13 +493,7 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
         Layout storage l = _layout();
         RecoveryRequest storage request = l.recoveryRequests[recoveryId];
 
-        if (request.executeAfter == 0) {
-            revert RecoveryNotPending();
-        }
-
-        if (request.cancelled) {
-            revert RecoveryNotPending();
-        }
+        if (!_isPendingRecovery(l, recoveryId, request)) revert RecoveryNotPending();
 
         if (block.timestamp < request.executeAfter) {
             revert RecoveryDelayNotPassed();
@@ -453,6 +508,7 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
                 emit CredentialStatusChanged(existingCredId, false);
             }
             delete l.credentials[existingCredId];
+            delete l.credentialProven[existingCredId];
         }
         // Clear the credentialIds array
         while (l.credentialIds.length > 0) {
@@ -470,24 +526,12 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
             active: true
         });
         l.credentialIds.push(credentialId);
+        ++l.credentialGeneration[credentialId];
 
         // Mark recovery as completed by setting executeAfter to 0
         request.executeAfter = 0;
 
-        // Cancel all other pending recovery requests to prevent race conditions
-        // where a second recovery could wipe the credential just added by this one.
-        uint256 pendingLen = l.pendingRecoveryIds.length;
-        for (uint256 i = 0; i < pendingLen; i++) {
-            bytes32 otherId = l.pendingRecoveryIds[i];
-            if (otherId != recoveryId && !l.recoveryRequests[otherId].cancelled) {
-                l.recoveryRequests[otherId].cancelled = true;
-                emit RecoveryCancelled(otherId);
-            }
-        }
-        // Clear the entire pending array since all are now resolved
-        while (l.pendingRecoveryIds.length > 0) {
-            l.pendingRecoveryIds.pop();
-        }
+        _advanceRecoveryPolicy(l);
 
         emit RecoveryCompleted(recoveryId, credentialId);
         emit CredentialAdded(credentialId, uint64(block.timestamp));
@@ -498,14 +542,18 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
         Layout storage l = _layout();
         RecoveryRequest storage request = l.recoveryRequests[recoveryId];
 
-        if (request.executeAfter == 0 || request.cancelled) {
-            revert RecoveryNotPending();
-        }
+        if (!_isPendingRecovery(l, recoveryId, request)) revert RecoveryNotPending();
 
         request.cancelled = true;
-        emit RecoveryCancelled(recoveryId);
+        bytes32[] storage pending = l.pendingRecoveriesByVersion[recoveryPolicyVersion()];
+        uint256 index = l.pendingRecoveryIndexes[recoveryId];
+        bytes32 lastId = pending[pending.length - 1];
+        pending[index] = lastId;
+        l.pendingRecoveryIndexes[lastId] = index;
+        pending.pop();
+        delete l.pendingRecoveryIndexes[recoveryId];
 
-        _removePendingRecovery(recoveryId);
+        emit RecoveryCancelled(recoveryId);
     }
 
     /*──────────────────────────── Execution Functions ─────────────────*/
@@ -595,22 +643,78 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
 
     /// @inheritdoc IPasskeyAccount
     function recoveryApprovalCount(bytes32 proposalId) external view override returns (uint256) {
-        return _layout().recoveryApprovals[proposalId];
+        Layout storage l = _layout();
+        (, bytes32 approvalKey) = _recoveryApprovalKey(l, proposalId, recoveryPolicyVersion());
+        return l.recoveryApprovals[approvalKey];
     }
 
     /// @inheritdoc IPasskeyAccount
     function hasApprovedRecovery(bytes32 proposalId, address guardianAddr) external view override returns (bool) {
-        return _layout().recoveryApprovedBy[proposalId][guardianAddr];
+        Layout storage l = _layout();
+        (, bytes32 approvalKey) = _recoveryApprovalKey(l, proposalId, recoveryPolicyVersion());
+        return l.recoveryApprovedBy[approvalKey][guardianAddr];
     }
 
     /// @inheritdoc IPasskeyAccount
     function recoveryDelay() external view override returns (uint48) {
-        return _layout().recoveryDelay;
+        return _effectiveRecoveryDelay(_layout().recoveryDelay);
+    }
+
+    function _effectiveRecoveryDelay(uint48 delay) private pure returns (uint48) {
+        if (delay > MAX_RECOVERY_DELAY) return MAX_RECOVERY_DELAY;
+        return delay < MIN_RECOVERY_DELAY ? MIN_RECOVERY_DELAY : delay;
     }
 
     /// @inheritdoc IPasskeyAccount
     function getRecoveryRequest(bytes32 recoveryId) external view override returns (RecoveryRequest memory) {
-        return _layout().recoveryRequests[recoveryId];
+        Layout storage l = _layout();
+        RecoveryRequest memory request = l.recoveryRequests[recoveryId];
+        if (request.executeAfter != 0) {
+            uint256 version = recoveryPolicyVersion();
+            if (version == 0 || l.recoveryRequestVersions[recoveryId] != version) request.cancelled = true;
+        }
+        return request;
+    }
+
+    /// @notice Identifies implementations that enforce the manager-backed recovery epoch.
+    function recoveryEpochFormat() external view returns (bytes32) {
+        return address(this) == _recoveryImplementation ? _RECOVERY_EPOCH_FORMAT : bytes32(0);
+    }
+
+    /// @inheritdoc IPasskeyAccount
+    /// @dev Zero disables recovery for deployments without an epoch-aware canonical beacon manager.
+    function recoveryPolicyVersion() public view override returns (uint256) {
+        address beacon;
+        bytes32 slot = _BEACON_SLOT;
+        assembly {
+            beacon := sload(slot)
+        }
+        (bool ok, bytes memory result) = beacon.staticcall(abi.encodeWithSignature("owner()"));
+        if (!ok || result.length != 32) return 0;
+        address manager = address(uint160(uint256(abi.decode(result, (bytes32)))));
+        (ok, result) = manager.staticcall(abi.encodeCall(IPasskeyRecoveryManager.walletRecoveryEpoch, (beacon)));
+        if (!ok || result.length != 64) return 0;
+        (bytes32 format, uint256 epoch) = abi.decode(result, (bytes32, uint256));
+        if (format != _RECOVERY_EPOCH_FORMAT || epoch == 0 || epoch > type(uint120).max) return 0;
+
+        // Reserve a distinct namespace from the predecessor and the earlier hashed domain.
+        uint256 policy = _layout().recoveryPolicyChanges + 1;
+        return (1 << 254) | (epoch << 128) | policy;
+    }
+
+    /// @notice Announce the current policy after a beacon upgrade for wallets and indexers.
+    function syncRecoveryPolicy() public returns (uint256 version) {
+        Layout storage l = _layout();
+        version = recoveryPolicyVersion();
+        if (l.announcedRecoveryVersion != version) {
+            l.announcedRecoveryVersion = version;
+            emit RecoveryPolicyVersionChanged(version);
+        }
+    }
+
+    /// @inheritdoc IPasskeyAccount
+    function getPendingRecoveryIds() external view override returns (bytes32[] memory) {
+        return _layout().pendingRecoveriesByVersion[recoveryPolicyVersion()];
     }
 
     /// @inheritdoc IPasskeyAccount
@@ -654,38 +758,41 @@ contract PasskeyAccount is Initializable, IAccount, IPasskeyAccount {
         }
     }
 
-    /**
-     * @notice Reset the per-guardian approval flags and the count for a recovery proposal.
-     * @param proposalId keccak256(credentialId, pubKeyX, pubKeyY)
-     * @dev Iterates the bounded guardian set. Called after quorum is reached and the request is
-     *      staged, so a subsequent recovery for the same key starts from a clean slate.
-     */
-    function _clearRecoveryApprovals(bytes32 proposalId) private {
-        Layout storage l = _layout();
-        uint256 len = l.guardians.length;
-        for (uint256 i = 0; i < len; i++) {
-            address g = l.guardians[i];
-            if (l.recoveryApprovedBy[proposalId][g]) {
-                l.recoveryApprovedBy[proposalId][g] = false;
-            }
+    function _requireOtherActiveCredential(Layout storage l, bytes32 excludedId) private view {
+        uint256 length = l.credentialIds.length;
+        for (uint256 i = 0; i < length; ++i) {
+            bytes32 id = l.credentialIds[i];
+            PasskeyCredential storage cred = l.credentials[id];
+            if (
+                id != excludedId && cred.active && l.credentialProven[id]
+                    && P256Verifier.isValidPublicKey(cred.publicKeyX, cred.publicKeyY)
+            ) return;
         }
-        l.recoveryApprovals[proposalId] = 0;
+        revert CannotRemoveLastCredential();
     }
 
-    /**
-     * @notice Remove a recovery ID from the pending array
-     * @param recoveryId The recovery ID to remove
-     */
-    function _removePendingRecovery(bytes32 recoveryId) private {
-        Layout storage l = _layout();
-        uint256 len = l.pendingRecoveryIds.length;
-        for (uint256 i = 0; i < len; i++) {
-            if (l.pendingRecoveryIds[i] == recoveryId) {
-                l.pendingRecoveryIds[i] = l.pendingRecoveryIds[len - 1];
-                l.pendingRecoveryIds.pop();
-                break;
-            }
-        }
+    function _advanceRecoveryPolicy(Layout storage l) private {
+        if (++l.recoveryPolicyChanges >= type(uint128).max) revert RecoveryDisabled();
+        syncRecoveryPolicy();
+    }
+
+    function _recoveryApprovalKey(Layout storage l, bytes32 proposalId, uint256 version)
+        private
+        view
+        returns (bytes32 roundBase, bytes32 approvalKey)
+    {
+        roundBase = keccak256(abi.encode(version, proposalId));
+        approvalKey = keccak256(abi.encode(roundBase, l.recoveryApprovalRounds[roundBase]));
+    }
+
+    function _isPendingRecovery(Layout storage l, bytes32 recoveryId, RecoveryRequest storage request)
+        private
+        view
+        returns (bool)
+    {
+        if (request.executeAfter == 0 || request.cancelled) return false;
+        uint256 version = recoveryPolicyVersion();
+        return version != 0 && l.recoveryRequestVersions[recoveryId] == version;
     }
 
     /// @notice Get max credentials from factory's global config

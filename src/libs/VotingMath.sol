@@ -64,6 +64,10 @@ library VotingMath {
         return since <= createdAt;
     }
 
+    function activationOk(uint64 since, uint64 createdAt, bool binding) internal pure returns (bool) {
+        return binding ? since < createdAt : activationOk(since, createdAt);
+    }
+
     /* ─────────── Validation Functions ─────────── */
 
     /**
@@ -331,7 +335,7 @@ library VotingMath {
      * @param totalsRaw [class] total raw votes per class
      * @param slices [class] slice percentages (must sum to 100)
      * @param thresholdPct Required support threshold percentage (1-100)
-     * @param strict Whether to require strict majority (winner > second)
+     * @param strict Whether the winning score must strictly exceed the runner-up
      * @return win Winning option index
      * @return ok Whether threshold is met and winner is valid
      * @return hi Highest combined score (scaled by N_SLICE_PRECISION)

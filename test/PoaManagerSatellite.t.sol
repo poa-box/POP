@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
+import {RemoteCommand} from "../src/crosschain/RemoteCommand.sol";
 import "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
 import "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
 import {PoaManager} from "../src/PoaManager.sol";
@@ -46,6 +47,8 @@ contract PoaManagerSatelliteTest is Test {
         pm = new PoaManager(address(reg));
         reg.transferOwnership(address(pm));
 
+        vm.mockCall(mailbox, abi.encodeWithSignature("localDomain()"), abi.encode(uint32(2)));
+
         // Deploy Satellite
         satellite = new PoaManagerSatellite(address(pm), mailbox, hubDomain, hubAddr);
 
@@ -59,16 +62,72 @@ contract PoaManagerSatelliteTest is Test {
 
     /*──────────── Helpers ───────────*/
 
-    function _upgradePayload(string memory typeName, address newImpl, string memory ver)
-        internal
-        pure
-        returns (bytes memory)
-    {
-        return abi.encode(uint8(0x01), typeName, newImpl, ver);
+    function _wrap(RemoteCommand.Action memory action) internal view returns (bytes memory) {
+        action.runtimeHash = action.target.codehash;
+        RemoteCommand.Envelope memory env = RemoteCommand.Envelope({
+            destination: 2,
+            recipient: address(satellite),
+            sequence: satellite.appliedSequence(RemoteCommand.stream(action)) + 1,
+            validUntil: uint64(block.timestamp + 7 days),
+            action: action
+        });
+        return abi.encode(RemoteCommand.VERSION, env);
     }
 
-    function _addTypePayload(string memory typeName, address impl) internal pure returns (bytes memory) {
-        return abi.encode(uint8(0x02), typeName, impl);
+    function _upgradePayload(string memory typeName, address impl, string memory ver)
+        internal
+        view
+        returns (bytes memory)
+    {
+        RemoteCommand.Action memory action;
+        action.kind = 1;
+        action.typeName = typeName;
+        action.target = impl;
+        action.version = ver;
+        bytes32 typeId = keccak256(bytes(typeName));
+        if (address(pm.beacons(typeId)) != address(0)) {
+            action.previousImplementation = pm.getCurrentImplementationById(typeId);
+        }
+        return _wrap(action);
+    }
+
+    function _addTypePayload(string memory typeName, address impl) internal view returns (bytes memory) {
+        RemoteCommand.Action memory action;
+        action.kind = 2;
+        action.typeName = typeName;
+        action.target = impl;
+        return _wrap(action);
+    }
+
+    function testReviewedReleaseChecksIdentityAndSequence() public {
+        bytes memory body = _addTypePayload("Verified", address(implV1));
+        (, RemoteCommand.Envelope memory env) = abi.decode(body, (uint8, RemoteCommand.Envelope));
+        env.action.runtimeHash = bytes32(uint256(1));
+        vm.expectRevert(abi.encodeWithSelector(PoaManagerSatellite.RuntimeHashMismatch.selector, address(implV1)));
+        _deliverMessage(abi.encode(RemoteCommand.VERSION, env));
+        _deliverMessage(body);
+        vm.expectRevert(PoaManagerSatellite.StaleCommand.selector);
+        _deliverMessage(body);
+    }
+
+    function testOrderedCommandsResumeAfterExplicitExpirySkip() public {
+        bytes memory body = _addTypePayload("Ordered", address(implV1));
+        (, RemoteCommand.Envelope memory env) = abi.decode(body, (uint8, RemoteCommand.Envelope));
+        uint64 deadline = env.validUntil;
+        env.sequence = 2;
+        env.validUntil = deadline + 7 days;
+        bytes memory successor = abi.encode(RemoteCommand.VERSION, env);
+        vm.expectRevert(PoaManagerSatellite.StaleCommand.selector);
+        _deliverMessage(successor);
+        env.sequence = 1;
+        env.validUntil = deadline;
+        bytes memory skip = abi.encode(RemoteCommand.SKIP_EXPIRED, env);
+        vm.expectRevert(PoaManagerSatellite.ExpiredCommand.selector);
+        _deliverMessage(skip);
+        vm.warp(uint256(deadline) + 1);
+        _deliverMessage(skip);
+        _deliverMessage(successor);
+        assertEq(pm.getCurrentImplementationById(keccak256("Ordered")), address(implV1));
     }
 
     function _deliverMessage(bytes memory body) internal {
@@ -182,7 +241,7 @@ contract PoaManagerSatelliteTest is Test {
         bytes memory body = _addTypePayload("Ghost", noCode);
 
         vm.prank(mailbox);
-        vm.expectRevert(PoaManager.ImplZero.selector);
+        vm.expectRevert(abi.encodeWithSelector(PoaManagerSatellite.RuntimeHashMismatch.selector, noCode));
         satellite.handle(hubDomain, bytes32(uint256(uint160(hubAddr))), body);
     }
 
@@ -478,8 +537,19 @@ contract PoaManagerSatelliteTest is Test {
 
     /*──────────── Admin Call Cross-Chain Helper ───────────*/
 
-    function _adminCallPayload(address target, bytes memory data) internal pure returns (bytes memory) {
-        return abi.encode(uint8(0x03), target, data);
+    function _adminCallPayload(address target, bytes memory data) internal view returns (bytes memory) {
+        RemoteCommand.Action memory action;
+        action.kind = 3;
+        action.target = target;
+        action.data = data;
+        action.returnHash = keccak256("");
+        action.beforeChecks = new RemoteCommand.StateCheck[](1);
+        action.afterChecks = new RemoteCommand.StateCheck[](1);
+        action.beforeChecks[0] = RemoteCommand.StateCheck(
+            address(pm), abi.encodeWithSignature("owner()"), keccak256(abi.encode(address(satellite)))
+        );
+        action.afterChecks[0] = action.beforeChecks[0];
+        return _wrap(action);
     }
 
     // ══════════════════════════════════════════════════════════

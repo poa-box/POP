@@ -1,0 +1,36 @@
+{
+  "arbitrum": {
+    "chainId": 42161,
+    "proxy": "0xD6659bCaFAdCB9CC2F57B7aE923c7F1Ca4438a11",
+    "blockNumber": 527215385,
+    "blockHash": "0x4b33f71b573920614056d35d002de47cec7b2f57ccb05d9185b003b134a9ffbd",
+    "creationBlock": 447059898,
+    "entryPoint": "0x0000000071727de22e5e9d8baf0edac6f37da032",
+    "shortfall": 5689291331510,
+    "reconciliation": "0x796d5e3484163623c32ff711c4a47a4a34632bf5d901e8620e9ff996c898f45a",
+    "orgIds": [
+      "0xa71879ef0e38b15fe7080196c0102f859e0ca8e7b8c0703ec8df03c66befd069"
+    ]
+  },
+  "gnosis": {
+    "chainId": 100,
+    "proxy": "0xdef1038c297493c0b5f82f0cdb49e929b53b4108",
+    "blockNumber": 49450110,
+    "blockHash": "0x37462b56de0e581bbc0bda4751de81afad6d57dd2f3afb8a42dad6a2fd63c7de",
+    "creationBlock": 45408015,
+    "entryPoint": "0x0000000071727de22e5e9d8baf0edac6f37da032",
+    "shortfall": 221373064875000000,
+    "reconciliation": "0x195f29843afc104f65e56fc4cfdb798409a5a42675540276d43f913ca9d78acc",
+    "orgIds": [
+      "0x112de94b6e6cba0ccece7301df866a932711655946942d795f07334e3fd6f46b",
+      "0x204558076efb2042ebc9b034aab36d85d672d8ac1fa809288da5b453a4714aae",
+      "0x263b2b29f392647f0fb8ddbb26f099e812ab4ba2777e5e07b906277164181f6b",
+      "0x3721271eb827a52a5adf676136d302efe19c34e72f08e080b07b225eecf27d78",
+      "0x4da432f1ecd4c0ac028ebde3a3f78510a21d54087b161590a63080d33b702b8d",
+      "0x9c22ff5f21f0b81b113e63f7db6da94fedef11b2119b4088b89664fb9a3cb658",
+      "0x9e199fafc1079dfb2b375cdac741cefb6c51d5f471f8afffa517442b6160463c",
+      "0xc0f2765d555e21bfad5c6b05accef86a5758e0dee3e9a5b4ee3c3f3069c2102e",
+      "0xf8eb3652e8f049128d4e3c9315875697f42990714f5e3410f15458805cc9073c"
+    ]
+  }
+}

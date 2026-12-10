@@ -178,14 +178,17 @@ contract DeployOrg is Script {
 
         OrgDeployer.DeploymentResult memory result;
 
-        if (config.withPaymaster) {
-            console.log("\nDeploying org WITH paymaster...");
-            // Note: Paymaster deployment requires additional bytecode parameter
-            // For now, deploy without paymaster. Add paymaster support as needed.
-            result = orgDeployer.deployFullOrg(params);
-            console.log("Warning: Paymaster deployment not yet implemented in script");
+        if (vm.keyExistsJson(configJson, ".issuancePolicy")) {
+            uint256 creatorCap = vm.parseJsonUint(configJson, ".issuancePolicy.creatorRewardCap");
+            require(creatorCap <= type(uint128).max, "creator reward cap exceeds uint128");
+            OrgDeployer.IssuancePolicy memory policy = OrgDeployer.IssuancePolicy({
+                epochCap: vm.parseJsonUint(configJson, ".issuancePolicy.epochCap"),
+                delegatedAwardCap: vm.parseJsonUint(configJson, ".issuancePolicy.delegatedAwardCap"),
+                creatorRewardCap: uint128(creatorCap)
+            });
+            ModulesFactory.ZkEmailConfig memory noInvites;
+            result = orgDeployer.deployFullOrgWithIssuanceLimits(params, noInvites, policy);
         } else {
-            console.log("\nDeploying org...");
             result = orgDeployer.deployFullOrg(params);
         }
 
@@ -524,25 +527,7 @@ contract DeployOrg is Script {
         params.hybridClasses = new IHybridVotingInit.ClassConfig[](config.votingClasses.length);
 
         for (uint256 i = 0; i < config.votingClasses.length; i++) {
-            VotingClassConfig memory vClass = config.votingClasses[i];
-
-            IHybridVotingInit.ClassStrategy strategy;
-            if (keccak256(bytes(vClass.strategy)) == keccak256(bytes("DIRECT"))) {
-                strategy = IHybridVotingInit.ClassStrategy.DIRECT;
-            } else if (keccak256(bytes(vClass.strategy)) == keccak256(bytes("ERC20_BAL"))) {
-                strategy = IHybridVotingInit.ClassStrategy.ERC20_BAL;
-            } else {
-                revert("Invalid strategy: must be DIRECT or ERC20_BAL");
-            }
-
-            params.hybridClasses[i] = IHybridVotingInit.ClassConfig({
-                strategy: strategy,
-                slicePct: vClass.slicePct,
-                quadratic: vClass.quadratic,
-                minBalance: vClass.minBalance,
-                asset: vClass.asset,
-                hatIds: vClass.hatIds
-            });
+            params.hybridClasses[i] = _votingClass(config.votingClasses[i]);
         }
 
         // Build role assignments (convert arrays to bitmaps)
@@ -581,6 +566,26 @@ contract DeployOrg is Script {
         });
 
         return params;
+    }
+
+    function _votingClass(VotingClassConfig memory config)
+        internal
+        pure
+        returns (IHybridVotingInit.ClassConfig memory cls)
+    {
+        bytes32 strategy = keccak256(bytes(config.strategy));
+        if (strategy == keccak256("DIRECT")) {
+            cls.strategy = IHybridVotingInit.ClassStrategy.DIRECT;
+        } else if (strategy == keccak256("ERC20_BAL")) {
+            cls.strategy = IHybridVotingInit.ClassStrategy.ERC20_BAL;
+        } else {
+            revert("Invalid strategy: must be DIRECT or ERC20_BAL");
+        }
+        cls.slicePct = config.slicePct;
+        cls.quadratic = config.quadratic;
+        cls.minBalance = config.minBalance;
+        cls.asset = config.asset;
+        cls.hatIds = config.hatIds;
     }
 
     function _buildBootstrapConfig(BootstrapConfigJson memory bootstrapJson)

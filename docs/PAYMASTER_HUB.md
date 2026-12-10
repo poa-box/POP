@@ -59,7 +59,7 @@ Unlimited organizations share one PaymasterHub contract. Each org has isolated c
 ### 2. **Solidarity Fund System**
 - **Grace Period:** New co-ops get 0.01 ETH (~$30) free gas for 90 days with zero deposits
 - **Progressive Tiers:** Small deposits get best match rates (2x), large orgs self-fund
-- **Automatic Contribution:** 1% of all gas spending goes to solidarity fund
+- **Automatic Contribution:** Eligible org operations pay a bounded solidarity fee
 - **50/50 Payment Split:** Every transaction splits costs between org's deposits and solidarity
 
 ### 3. **Rules Engine**
@@ -135,7 +135,7 @@ mapping(bytes32 orgId => mapping(bytes32 => Budget)) private _budgets;
 
 ### Solidarity Fund System
 
-The solidarity fund is **automatic mutual aid at the protocol level**. Every transaction contributes 1% of its gas cost to a shared pool, which is then redistributed to organizations based on need using a progressive tier system.
+The solidarity fund redistributes donations and fees from eligible org operations to organizations under a progressive tier system.
 
 #### Components
 
@@ -172,56 +172,23 @@ if (deposited <= minDeposit * 2) {
 return 0;
 ```
 
-**3. 50/50 Payment Split**
+**3. Prefund allocation and settlement**
 
-Every transaction tries to split costs evenly between the org's deposits and solidarity:
+EntryPoint v0.7 removes the operation's entire prefund from the hub's deposit before paymaster validation. The hub debits the corresponding claims and reserves budget usage during validation. Onboarding and org deployment draw entirely from solidarity and are disabled while distribution is paused. Ordinary org operations use the following priority.
 
-```
-During Grace (Day 0-90):
-  fromSolidarity = 100% of gas cost
-  fromDeposits = 0%
+- When distribution is paused, the org covers all prefund. Otherwise, eligible orgs below the minimum deposit in their initial grace period draw entirely from solidarity.
+- Other eligible orgs must meet the minimum deposit. The hub targets half of prefund from solidarity, capped by that org's remaining allowance and the available fund. When necessary it increases the solidarity share to cover a shortfall in org funds within those same caps.
+- On callback completion, the hub calculates the bounded bill as `min(prefund, costSoFar + effectiveGasPrice * (callbackGasLimit + 10_000 + floor((callGasLimit + callbackGasLimit) / 10)))`. The extra gas covers the callback limit, EntryPoint overhead and an upper bound on the v0.7 unused execution gas penalty. The accepted callback gas range is 80,000–150,000, inclusive.
+- Settlement uses only the operation's original prefund allocation. It targets the same split at the billed cost, applies the original pool caps and rebates unused validation debits to their respective pools. The bounded bill can exceed the final EntryPoint receipt charge, including on execution revert. An exact rebate would need a settlement mechanism with verifiable access to the final charge.
+- If the callback reverts or is skipped, the hub retains the entire prefund debit and applies no fee. Canonical v0.7 skips the paymaster callback when recovering from a failed callback. A surplus from conservative billing stays in the EntryPoint deposit outside tracked claims.
 
-After Grace (Day 91+):
-  halfCost = actualGasCost / 2
+**4. 90-day periods**
 
-  // Try 50/50 split
-  fromDeposits = min(halfCost, depositAvailable)
-  fromSolidarity = min(halfCost, solidarityRemaining)
+Solidarity usage resets when a 90-day boundary elapses. The first period uses registration time if no period start is stored. Deposits and withdrawals leave the period start unchanged. The lens projects the current period's usage even before the next write.
 
-  // If one pool is short, use the other
-  if (fromDeposits + fromSolidarity < actualGasCost) {
-      Try deposits first, then solidarity
-  }
-```
+**5. Solidarity fee priority**
 
-**Why 50/50?**
-- ✅ Immediate benefit even if you don't exhaust deposits
-- ✅ Prevents gaming (can't hoard deposits to maximize solidarity)
-- ✅ Fair to all participants
-
-**4. 90-Day Periods with Dual Reset**
-
-Solidarity allowances reset when:
-- **Time-based:** 90 days elapse since period start, OR
-- **Deposit-based:** Deposit balance crosses minimum threshold from below
-
-This creates a natural commitment mechanism without per-transaction overhead.
-
-**5. Automatic Fee Collection**
-
-Every transaction automatically collects **1% solidarity fee**:
-
-```solidity
-solidarityFee = (actualGasCost * 100) / 10000; // 1%
-
-// Update org spending
-org.spent += fromDeposits;
-org.solidarityUsedThisPeriod += fromSolidarity;
-
-// Update solidarity fund
-solidarity.balance -= fromSolidarity; // Paid out
-solidarity.balance += solidarityFee;  // Collected
-```
+For non-exempt org operations, the hub snapshots the configured fee rate at validation, with a default of 100 basis points. Settlement targets `floor(boundedBill * feeBps / 10_000)`, then caps the amount at the org's remaining deposit room after prefund debits and its own rebate, and at available room in the fund's accounting field. The fee moves a claim from the org to solidarity. Prefund takes priority over fees. Other operations' reservations and callback order can change the room available for a fee. An org that draws its whole prefund under the initial-grace exemption pays no fee. Global sponsorship paths also pay no fee.
 
 #### Deposit & Donation Functions
 
@@ -506,8 +473,8 @@ function _validateFeeCaps(PackedUserOperation calldata userOp, bytes32 orgId) {
     FeeCaps storage caps = _feeCaps[orgId];
 
     // Unpack fees from userOp.gasFees
-    uint256 maxPriorityFeePerGas = uint128(userOp.gasFees);
-    uint256 maxFeePerGas = uint128(userOp.gasFees >> 128);
+    uint256 maxPriorityFeePerGas = uint128(uint256(userOp.gasFees >> 128));
+    uint256 maxFeePerGas = uint128(uint256(userOp.gasFees));
 
     // Check base fee
     if (caps.maxFeePerGas != 0 && maxFeePerGas > caps.maxFeePerGas) {
@@ -913,7 +880,8 @@ interface IPaymaster {
     function postOp(
         PostOpMode mode,
         bytes calldata context,
-        uint256 actualGasCost
+        uint256 actualGasCost,
+        uint256 actualUserOpFeePerGas
     ) external;
 }
 ```
@@ -923,6 +891,8 @@ interface IPaymaster {
 1. **User creates UserOp** with paymaster field:
 ```
 paymasterAndData = PaymasterHub address (20 bytes)
+                 + paymasterVerificationGasLimit (16 bytes, big-endian)
+                 + paymasterPostOpGasLimit (16 bytes, big-endian)
                  + version (1 byte)
                  + orgId (32 bytes)
                  + subjectType (1 byte)
@@ -939,14 +909,18 @@ paymasterAndData = PaymasterHub address (20 bytes)
    - Check per-subject budget
    - Check org balance (deposits)
    - Check solidarity access (grace or tier)
-   - Return context for postOp
+   - Debit allocated prefund and reserve budget usage
+   - Return the allocation and settlement terms for postOp
 
 3. **EntryPoint executes UserOp**
 
 4. **EntryPoint calls `postOp`:**
-   - Update per-subject budget usage
-   - Update org financials (50/50 split)
-   - Collect 1% solidarity fee
+   - Bill the bounded cost and release the unused portion of the validation debit
+   - Collect any applicable fee within available org funds
+
+### Legacy liquidity activation
+
+The beacon upgrade gates sponsorship, tracked deposits and donations, registration, and both withdrawal paths on activation for every legacy proxy. Fresh proxies activate with zero claims during initialization. Follow the [per-chain migration runbook](../script/upgrades/PAYMASTER_LIQUIDITY_MIGRATION.md) before resuming traffic.
 
 ### Storage Layout (ERC-7201)
 
@@ -1105,3 +1079,5 @@ event OrgBannedFromSolidarity(bytes32 indexed orgId, bool banned);
 **Last Updated:** 2025
 **Maintainers:** POA Engineering Team
 **License:** MIT
+
+An organization omitted from a legacy activation inventory cannot spend, deposit or withdraw against the shared ledger until its opening claim is included. Anyone can call `reconcileLegacyOrg(orgId)`. It derives the claim from stored financials, requires sufficient EntryPoint backing for existing claims and the new amount, and credits it once. Verify the complete organization inventory before enabling sponsorship.

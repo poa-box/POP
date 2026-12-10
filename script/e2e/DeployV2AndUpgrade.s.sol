@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import "forge-std/Script.sol";
 import "forge-std/console.sol";
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
+import {ReviewedRelease} from "../helpers/ReviewedRelease.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 import {HybridVoting} from "../../src/HybridVoting.sol";
 
@@ -64,12 +65,8 @@ contract TriggerCrossChainUpgrade is Script {
 
         require(newImpl.code.length > 0, "V2 impl not deployed on this chain");
 
-        // Send ETH to cover Hyperlane protocol fees (0.001 ETH per satellite, generous buffer)
-        uint256 fee = 0.001 ether;
-        console.log("Sending fee:", fee);
-
         vm.startBroadcast(deployerKey);
-        PoaManagerHub(payable(hubAddr)).upgradeBeaconCrossChain{value: fee}("HybridVoting", newImpl, "v2");
+        ReviewedRelease.upgrade(PoaManagerHub(payable(hubAddr)), "HybridVoting", newImpl, "v2");
         vm.stopBroadcast();
 
         console.log("Upgrade dispatched. Hyperlane will relay to satellites.");

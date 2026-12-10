@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import "forge-std/Script.sol";
 import "forge-std/console.sol";
 import {PoaManager} from "../../src/PoaManager.sol";
+import {ReviewedRelease} from "../helpers/ReviewedRelease.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
 
@@ -72,7 +73,7 @@ contract Step1_DeployImplsOnGnosis is Script {
 contract Step2_UpgradeFromArbitrum is Script {
     address constant HUB = 0xB72840B343654eAfb2CFf7acC4Fc6b59E6c3CC71;
     address constant DD = 0x4aC8B5ebEb9D8C3dE3180ddF381D552d59e8835a;
-    uint256 constant HYPERLANE_FEE = 0.005 ether;
+
     string constant VERSION = "v7";
 
     function run() public {
@@ -83,7 +84,7 @@ contract Step2_UpgradeFromArbitrum is Script {
         DeterministicDeployer dd = DeterministicDeployer(DD);
 
         console.log("\n=== Step 2: Upgrade 6 beacons from Arbitrum ===");
-        require(hub.owner() == deployer, "Deployer must own Hub");
+        // The checked release executes through the owning timelock after handoff.
 
         string[6] memory names =
             ["HybridVoting", "DirectDemocracyVoting", "QuickJoin", "ParticipationToken", "OrgDeployer", "PaymasterHub"];
@@ -107,7 +108,7 @@ contract Step2_UpgradeFromArbitrum is Script {
                 console.log("  Deployed on Arb:", names[i]);
             }
 
-            hub.upgradeBeaconCrossChain{value: HYPERLANE_FEE}(names[i], predicted, VERSION);
+            ReviewedRelease.upgrade(hub, names[i], predicted, VERSION);
             console.log("  Upgraded:", names[i], "->", predicted);
         }
 

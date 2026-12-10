@@ -23,8 +23,13 @@ interface IExecutor {
 }
 
 interface IParticipationTokenConfig {
+    function setIssuanceLimits(uint256 epochCap, uint256 delegatedAwardCap) external;
     function setTaskManager(address taskManager) external;
     function setEducationHub(address educationHub) external;
+}
+
+interface IEducationRewardPolicy {
+    function setCreatorRewardCap(uint128 cap) external;
 }
 
 /**
@@ -35,6 +40,7 @@ interface IParticipationTokenConfig {
 contract Executor is Initializable, OwnableUpgradeable, PausableUpgradeable, ReentrancyGuardUpgradeable, IExecutor {
     /* ─────────── Errors ─────────── */
     error UnauthorizedCaller();
+    error InvalidRewardPolicy();
     error CallFailed(uint256 index, bytes lowLevelData);
     error EmptyBatch();
     error TooManyCalls();
@@ -43,11 +49,24 @@ contract Executor is Initializable, OwnableUpgradeable, PausableUpgradeable, Ree
     error ZeroAddress();
     error TimelockNotExpired();
     error SweepFailed();
+    error ContractRequired();
+    error UnexpectedReturn(uint256 index);
+    error ReturnDataTooLarge(uint256 index);
+    error UnexpectedPendingCaller();
+    error RecoveryTooEarly();
 
     /* ─────────── Constants ─────────── */
     uint8 public constant MAX_CALLS_PER_BATCH = 20;
     uint8 public constant MAX_HATS_PER_MINT = 20;
+    uint256 public constant MAX_RETURN_BYTES = 1024;
+    uint256 public constant MAX_PAUSE = 2 days;
     uint256 public constant CALLER_CHANGE_DELAY = 2 days;
+
+    enum CallMode {
+        Write,
+        Read,
+        DynamicWrite
+    }
 
     /* ─────────── ERC-7201 Storage ─────────── */
     /// @custom:storage-location erc7201:poa.executor.storage
@@ -59,6 +78,8 @@ contract Executor is Initializable, OwnableUpgradeable, PausableUpgradeable, Ree
         uint256 callerChangeTimestamp;
         // Reserved original Hats pointer from migration; never restored or written.
         address legacyHats;
+        uint64 resumeAt;
+        uint256 rotationNonce;
     }
 
     bytes32 private constant _STORAGE_SLOT = keccak256("poa.executor.storage");
@@ -111,20 +132,47 @@ contract Executor is Initializable, OwnableUpgradeable, PausableUpgradeable, Ree
 
     /// @notice Propose a new caller (subject to CALLER_CHANGE_DELAY)
     function proposeCaller(address newCaller) external {
+        if (msg.sender == address(this) && newCaller.code.length == 0) revert ContractRequired();
         if (newCaller == address(0)) revert ZeroAddress();
         Layout storage l = _layout();
-        if (msg.sender != l.allowedCaller && msg.sender != owner()) revert UnauthorizedCaller();
+        if (msg.sender != l.allowedCaller && msg.sender != owner() && msg.sender != address(this)) {
+            revert UnauthorizedCaller();
+        }
+        ++l.rotationNonce;
         l.pendingCaller = newCaller;
         l.callerChangeTimestamp = block.timestamp;
         emit CallerChangeProposed(newCaller, block.timestamp + CALLER_CHANGE_DELAY);
     }
 
     /// @notice Accept the pending caller after the timelock delay
+    function pendingCallerChange() external view returns (address pending, uint256 readyAt, uint256 nonce) {
+        Layout storage l = _layout();
+        return (
+            l.pendingCaller,
+            l.pendingCaller == address(0) ? 0 : l.callerChangeTimestamp + CALLER_CHANGE_DELAY,
+            l.rotationNonce
+        );
+    }
+
+    /// @notice Governance commits to one nomination; replacing it invalidates outstanding accept ballots.
+    function acceptProposedCaller(address expected, uint256 nonce) external {
+        Layout storage l = _layout();
+        if (l.pendingCaller != expected || l.rotationNonce != nonce) revert UnexpectedPendingCaller();
+        if (expected.code.length == 0) revert ContractRequired();
+        _acceptCaller();
+    }
+
     function acceptCaller() external {
+        _acceptCaller();
+    }
+
+    function _acceptCaller() private {
         Layout storage l = _layout();
         if (l.pendingCaller == address(0)) revert ZeroAddress();
         if (block.timestamp < l.callerChangeTimestamp + CALLER_CHANGE_DELAY) revert TimelockNotExpired();
-        if (msg.sender != l.allowedCaller && msg.sender != owner()) revert UnauthorizedCaller();
+        if (msg.sender != l.allowedCaller && msg.sender != owner() && msg.sender != address(this)) {
+            revert UnauthorizedCaller();
+        }
         l.allowedCaller = l.pendingCaller;
         l.pendingCaller = address(0);
         l.callerChangeTimestamp = 0;
@@ -134,7 +182,9 @@ contract Executor is Initializable, OwnableUpgradeable, PausableUpgradeable, Ree
     /// @notice Cancel a pending caller change
     function cancelCallerChange() external {
         Layout storage l = _layout();
-        if (msg.sender != l.allowedCaller && msg.sender != owner()) revert UnauthorizedCaller();
+        if (msg.sender != l.allowedCaller && msg.sender != owner() && msg.sender != address(this)) {
+            revert UnauthorizedCaller();
+        }
         l.pendingCaller = address(0);
         l.callerChangeTimestamp = 0;
         emit CallerChangeCancelled();
@@ -146,7 +196,7 @@ contract Executor is Initializable, OwnableUpgradeable, PausableUpgradeable, Ree
         Layout storage l = _layout();
         // Authorized callers: the owner, the allowed caller (governance), or the Executor itself.
         // The self-call path lets a governance batch authorize a hat minter on an org whose owner
-        // is already renounced — execute() permits self-targeting ONLY this exact function.
+        // is already renounced. Only explicitly listed selectors can self-target.
         if (msg.sender != owner() && msg.sender != l.allowedCaller && msg.sender != address(this)) {
             revert UnauthorizedCaller();
         }
@@ -178,7 +228,7 @@ contract Executor is Initializable, OwnableUpgradeable, PausableUpgradeable, Ree
 
         // Mint each authority subject to the user
         for (uint256 i = 0; i < hatIds.length; i++) {
-            l.hats.mintHat(hatIds[i], user);
+            if (!l.hats.mintHat(hatIds[i], user)) revert UnexpectedReturn(i);
         }
 
         emit HatsMinted(user, hatIds);
@@ -192,20 +242,21 @@ contract Executor is Initializable, OwnableUpgradeable, PausableUpgradeable, Ree
         if (len > MAX_CALLS_PER_BATCH) revert TooManyCalls();
 
         for (uint256 i; i < len;) {
-            if (batch[i].target == address(this)) {
-                // Self-targeting is forbidden EXCEPT for a narrow allowlist of admin functions that
-                // governance must be able to invoke on the Executor itself (impossible otherwise once
-                // ownership is renounced): setHatMinterAuthorization and setMembershipAuthority (the
-                // authority repoint). Every other self-admin function (setCaller, pause,
-                // sweep, …) still reverts TargetSelf.
-                bytes4 sel = bytes4(batch[i].data);
-                if (sel != this.setHatMinterAuthorization.selector && sel != this.setMembershipAuthority.selector) {
-                    revert TargetSelf();
-                }
+            Call calldata action = batch[i];
+            if (action.target == address(this)) {
+                bytes4 sel = bytes4(action.data);
+                if (
+                    sel != this.setHatMinterAuthorization.selector && sel != this.setMembershipAuthority.selector
+                        && sel != this.proposeCaller.selector && sel != this.acceptProposedCaller.selector
+                        && sel != this.cancelCallerChange.selector && sel != this.pause.selector
+                        && sel != this.checkedCall.selector && sel != this.callWithPostcondition.selector
+                        && sel != this.assertState.selector
+                ) revert TargetSelf();
             }
-
-            (bool ok, bytes memory ret) = batch[i].target.call{value: batch[i].value}(batch[i].data);
-            if (!ok) revert CallFailed(i, ret);
+            bytes memory ret = _invoke(i, action.target, action.value, action.data, CallMode.Write);
+            // Ordinary calls support void methods and canonical boolean success. Methods returning
+            // other values use checkedCall with a proposal-committed expected response.
+            if (ret.length != 0 && (ret.length != 32 || abi.decode(ret, (uint256)) != 1)) revert UnexpectedReturn(i);
 
             emit CallExecuted(proposalId, i, batch[i].target, batch[i].value);
             unchecked {
@@ -215,14 +266,110 @@ contract Executor is Initializable, OwnableUpgradeable, PausableUpgradeable, Ree
         emit BatchExecuted(proposalId, len);
     }
 
+    /// @notice Typed batch action. Preserves this proxy as target caller and checks the complete ABI response.
+    function checkedCall(address target, bytes calldata data, bytes32 expectedReturnHash) external payable {
+        if (msg.sender != address(this)) revert UnauthorizedCaller();
+        if (target == address(this)) revert TargetSelf();
+        bytes memory result = _invoke(0, target, msg.value, data, CallMode.Write);
+        if (keccak256(result) != expectedReturnHash) revert UnexpectedReturn(0);
+    }
+
+    /// @notice For a method with a dynamic result, verify the resulting target state in this same call.
+    enum WriteResult {
+        ExactHash,
+        Dynamic
+    }
+
+    function callWithPostcondition(
+        address target,
+        bytes calldata data,
+        WriteResult policy,
+        bytes32 expectedWriteHash,
+        bytes calldata query,
+        bytes32 expectedStateHash
+    ) external payable {
+        if (msg.sender != address(this)) revert UnauthorizedCaller();
+        if (target == address(this)) revert TargetSelf();
+        if (policy == WriteResult.ExactHash) {
+            bytes memory response = _invoke(0, target, msg.value, data, CallMode.Write);
+            if (keccak256(response) != expectedWriteHash) revert UnexpectedReturn(0);
+        } else {
+            if (expectedWriteHash != bytes32(0)) revert UnexpectedReturn(0);
+            _invoke(0, target, msg.value, data, CallMode.DynamicWrite);
+        }
+        bytes memory state = _invoke(0, target, 0, query, CallMode.Read);
+        if (keccak256(state) != expectedStateHash) revert UnexpectedReturn(0);
+    }
+
+    /// @notice Place after an action in the same batch to assert observable state before committing.
+    function assertState(address target, bytes calldata query, bytes32 expectedReturnHash) external {
+        if (msg.sender != address(this)) revert UnauthorizedCaller();
+        bytes memory result = _invoke(0, target, 0, query, CallMode.Read);
+        if (keccak256(result) != expectedReturnHash) revert UnexpectedReturn(0);
+    }
+
+    function _invoke(uint256 index, address target, uint256 value, bytes calldata data, CallMode mode)
+        private
+        returns (bytes memory result)
+    {
+        if (target == address(0)) revert ZeroAddress();
+        bool readOnly = mode == CallMode.Read;
+        // Only an explicit value transfer with empty calldata may target an address without code.
+        if (target.code.length == 0 && (readOnly || data.length != 0 || value == 0)) revert ContractRequired();
+        bool ok;
+        uint256 size;
+        assembly ("memory-safe") {
+            let ptr := mload(0x40)
+            calldatacopy(ptr, data.offset, data.length)
+            switch readOnly
+            case 1 { ok := staticcall(gas(), target, ptr, data.length, 0, 0) }
+            default { ok := call(gas(), target, value, ptr, data.length, 0, 0) }
+            size := returndatasize()
+        }
+        if (ok && mode == CallMode.DynamicWrite) {
+            // Accept a single ABI bytes/string or array of 32-byte words. Check the head only,
+            // including the exact payload extent, so returning more data cannot force a large copy.
+            if (size < 64 || size % 32 != 0) revert UnexpectedReturn(index);
+            uint256 offset;
+            uint256 length;
+            assembly ("memory-safe") {
+                returndatacopy(0, 0, 64)
+                offset := mload(0)
+                length := mload(32)
+            }
+            uint256 payload = size - 64;
+            bool bytesShape = length <= payload && payload - length < 32;
+            if (offset != 32 || (!bytesShape && length != payload / 32)) revert UnexpectedReturn(index);
+            return new bytes(0);
+        }
+        if (ok && size > MAX_RETURN_BYTES) revert ReturnDataTooLarge(index);
+        result = new bytes(size > MAX_RETURN_BYTES ? MAX_RETURN_BYTES : size);
+        assembly ("memory-safe") { returndatacopy(add(result, 32), 0, mload(result)) }
+        if (!ok) revert CallFailed(index, result);
+    }
+
     /* ─────────── Beacon ownership ─────────── */
     function acceptBeaconOwnership(address beacon) external onlyOwner {
         SwitchableBeacon(beacon).acceptOwnership();
     }
 
     /* ─────────── Guardian helpers ─────────── */
-    function pause() external onlyOwner {
+    function pause() external {
+        if (msg.sender != address(this) && msg.sender != owner()) revert UnauthorizedCaller();
+        _layout().resumeAt = uint64(block.timestamp + MAX_PAUSE);
         _pause();
+    }
+
+    function recoverExpiredPause() external {
+        if (!paused()) return;
+        Layout storage l = _layout();
+        if (l.resumeAt == 0) {
+            // Legacy paused proxy: start a bounded recovery clock once.
+            l.resumeAt = uint64(block.timestamp + MAX_PAUSE);
+            return;
+        }
+        if (block.timestamp < l.resumeAt) revert RecoveryTooEarly();
+        _unpause();
     }
 
     function unpause() external onlyOwner {
@@ -281,6 +428,21 @@ contract Executor is Initializable, OwnableUpgradeable, PausableUpgradeable, Ree
         IParticipationTokenConfig(token).setTaskManager(taskManager);
         if (educationHub != address(0)) {
             IParticipationTokenConfig(token).setEducationHub(educationHub);
+        }
+    }
+
+    /// @notice Set the founder's issuance policy before the executor renounces bootstrap ownership.
+    function configureInitialRewardLimits(
+        address token,
+        address educationHub,
+        uint256 epochCap,
+        uint256 awardCap,
+        uint128 educationCap
+    ) external onlyOwner {
+        IParticipationTokenConfig(token).setIssuanceLimits(epochCap, awardCap);
+        if (educationCap != 0) {
+            if (educationHub == address(0) || educationCap > awardCap) revert InvalidRewardPolicy();
+            IEducationRewardPolicy(educationHub).setCreatorRewardCap(educationCap);
         }
     }
 

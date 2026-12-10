@@ -20,6 +20,7 @@ contract MockEscrow {
     }
 
     DepositRecord[] public deposits;
+    bool public skipDebit;
     bool public shouldRevert;
     string public revertReason;
 
@@ -28,8 +29,13 @@ contract MockEscrow {
         revertReason = _reason;
     }
 
+    function setSkipDebit() external {
+        skipDebit = true;
+    }
+
     function depositTo(address _depositor, CashOutRelay.CreateDepositParams calldata _params) external {
         if (shouldRevert) revert(revertReason);
+        if (skipDebit) return;
 
         // Pull USDC from caller (same as real escrow)
         _params.token.transferFrom(msg.sender, address(this), _params.amount);
@@ -145,9 +151,9 @@ contract CashOutRelayTest is Test {
         );
         relay = CashOutRelay(payable(address(new ERC1967Proxy(address(impl), initData))));
 
-        // H-01: register the trusted Bungee executor that is allowed to call executeData.
+        // H-01: register the trusted Bungee executor that is allowed to call executeFundedDelivery.
         vm.prank(OWNER);
-        relay.setBungeeExecutor(BUNGEE);
+        relay.setFundedBridgeExecutor(BUNGEE);
 
         // Tell mock transmitter where the relay is (so it mints USDC there)
         mockTransmitter.setRelay(address(relay));
@@ -179,29 +185,31 @@ contract CashOutRelayTest is Test {
         );
     }
 
-    function _mintAndDeliver(uint256 amount) internal {
-        // Simulate Bungee delivering USDC to the relay
-        usdc.mint(address(relay), amount);
+    function _fundExecutor(uint256 amount) internal {
+        // Fund the authenticated executor for this delivery.
+        usdc.mint(BUNGEE, amount);
+        vm.prank(BUNGEE);
+        usdc.approve(address(relay), amount);
     }
 
-    function _callExecuteData(bytes32 requestHash, uint256 amount, bytes memory callData) internal {
+    function _callFundedDelivery(bytes32 requestHash, uint256 amount, bytes memory callData) internal {
         uint256[] memory amounts = new uint256[](1);
         amounts[0] = amount;
         address[] memory tokens = new address[](1);
         tokens[0] = address(usdc);
 
         vm.prank(BUNGEE);
-        relay.executeData(requestHash, amounts, tokens, callData);
+        relay.executeFundedDelivery(requestHash, amounts, tokens, callData);
     }
 
     /*═══════════════════════ HAPPY PATH ═══════════════════════*/
 
     function testHappyPath_DepositCreatedAndOwnedByUser() public {
         uint256 amount = 50e6; // $50 USDC
-        _mintAndDeliver(amount);
+        _fundExecutor(amount);
 
         bytes memory callData = _encodeCashOutParams(USER, amount);
-        _callExecuteData(keccak256("req1"), amount, callData);
+        _callFundedDelivery(keccak256("req1"), amount, callData);
 
         // Verify: escrow received the deposit
         assertEq(escrow.depositCount(), 1, "Should have 1 deposit");
@@ -223,14 +231,14 @@ contract CashOutRelayTest is Test {
 
     function testHappyPath_EmitsEvent() public {
         uint256 amount = 25e6;
-        _mintAndDeliver(amount);
+        _fundExecutor(amount);
 
         bytes memory callData = _encodeCashOutParams(USER, amount);
 
         vm.expectEmit(true, true, false, true);
         emit CashOutRelay.CashOutDeposited(USER, keccak256("req1"), amount, VENMO_METHOD);
 
-        _callExecuteData(keccak256("req1"), amount, callData);
+        _callFundedDelivery(keccak256("req1"), amount, callData);
     }
 
     function testHappyPath_MultipleConcurrentUsers() public {
@@ -239,12 +247,12 @@ contract CashOutRelayTest is Test {
         uint256 amount2 = 100e6;
 
         // User 1
-        _mintAndDeliver(amount1);
-        _callExecuteData(keccak256("req1"), amount1, _encodeCashOutParams(USER, amount1));
+        _fundExecutor(amount1);
+        _callFundedDelivery(keccak256("req1"), amount1, _encodeCashOutParams(USER, amount1));
 
         // User 2
-        _mintAndDeliver(amount2);
-        _callExecuteData(keccak256("req2"), amount2, _encodeCashOutParams(user2, amount2));
+        _fundExecutor(amount2);
+        _callFundedDelivery(keccak256("req2"), amount2, _encodeCashOutParams(user2, amount2));
 
         assertEq(escrow.depositCount(), 2, "Should have 2 deposits");
         assertEq(usdc.balanceOf(address(relay)), 0, "Relay should be empty");
@@ -258,11 +266,11 @@ contract CashOutRelayTest is Test {
     ///         left behind by a partial fill.
     function testFullFill_RangePinnedToDeliveredAmount_IgnoresParams() public {
         uint256 amount = 50e6;
-        _mintAndDeliver(amount);
+        _fundExecutor(amount);
 
         // Caller asks for a wide range $1..$50; relay must override.
         bytes memory callData = _encodeCashOutParamsWithRange(USER, 1e6, 50e6);
-        _callExecuteData(keccak256("wide-range"), amount, callData);
+        _callFundedDelivery(keccak256("wide-range"), amount, callData);
 
         (,,,, uint256 minIntent, uint256 maxIntent) = escrow.deposits(0);
         assertEq(minIntent, amount, "min must be pinned to delivered amount, not params.min");
@@ -273,10 +281,10 @@ contract CashOutRelayTest is Test {
     ///         not weaken the on-deposit constraint — relay overrides regardless.
     function testFullFill_RangePinned_AdversarialParams() public {
         uint256 amount = 25e6;
-        _mintAndDeliver(amount);
+        _fundExecutor(amount);
 
         bytes memory callData = _encodeCashOutParamsWithRange(USER, 0, type(uint256).max);
-        _callExecuteData(keccak256("adversarial-range"), amount, callData);
+        _callFundedDelivery(keccak256("adversarial-range"), amount, callData);
 
         (,,,, uint256 minIntent, uint256 maxIntent) = escrow.deposits(0);
         assertEq(minIntent, amount, "min must be pinned to delivered, not 0");
@@ -291,12 +299,12 @@ contract CashOutRelayTest is Test {
         uint256 inputAmount = 7_000_000; // $7.00 — what the user submitted on Arb
         uint256 deliveredAmount = 6_948_895; // ~0.73% slippage — real fill from prod
 
-        _mintAndDeliver(deliveredAmount);
+        _fundExecutor(deliveredAmount);
 
         // Frontend encoded params with maxIntentAmount = inputAmount (what user
         // asked for), but relay sees only deliveredAmount on the destination side.
         bytes memory callData = _encodeCashOutParamsWithRange(USER, 1e6, inputAmount);
-        _callExecuteData(keccak256("post-slippage"), deliveredAmount, callData);
+        _callFundedDelivery(keccak256("post-slippage"), deliveredAmount, callData);
 
         (, uint256 depAmount,,, uint256 minIntent, uint256 maxIntent) = escrow.deposits(0);
         assertEq(depAmount, deliveredAmount, "deposit funded with delivered, not requested");
@@ -308,7 +316,7 @@ contract CashOutRelayTest is Test {
 
     function testEscrowReverts_HoldsUSDCForRecovery() public {
         uint256 amount = 50e6;
-        _mintAndDeliver(amount);
+        _fundExecutor(amount);
 
         // Make escrow revert
         escrow.setRevert(true, "ZKP2P paused");
@@ -317,7 +325,7 @@ contract CashOutRelayTest is Test {
         bytes memory callData = _encodeCashOutParams(USER, amount);
 
         // Should NOT revert — relay catches it
-        _callExecuteData(reqHash, amount, callData);
+        _callFundedDelivery(reqHash, amount, callData);
 
         // USDC should be held in relay
         assertEq(usdc.balanceOf(address(relay)), amount, "Relay should hold USDC after failure");
@@ -330,11 +338,11 @@ contract CashOutRelayTest is Test {
 
     function testRecovery_UserCanRecoverFailedDeposit() public {
         uint256 amount = 50e6;
-        _mintAndDeliver(amount);
+        _fundExecutor(amount);
 
         escrow.setRevert(true, "paused");
         bytes32 reqHash = keccak256("req_recover");
-        _callExecuteData(reqHash, amount, _encodeCashOutParams(USER, amount));
+        _callFundedDelivery(reqHash, amount, _encodeCashOutParams(USER, amount));
 
         // User recovers
         vm.prank(USER);
@@ -347,11 +355,11 @@ contract CashOutRelayTest is Test {
 
     function testRecovery_NonDepositorCannotRecover() public {
         uint256 amount = 50e6;
-        _mintAndDeliver(amount);
+        _fundExecutor(amount);
 
         escrow.setRevert(true, "paused");
         bytes32 reqHash = keccak256("req_steal");
-        _callExecuteData(reqHash, amount, _encodeCashOutParams(USER, amount));
+        _callFundedDelivery(reqHash, amount, _encodeCashOutParams(USER, amount));
 
         // Attacker tries to recover
         vm.prank(address(0xA77AC6));
@@ -361,11 +369,11 @@ contract CashOutRelayTest is Test {
 
     function testRecovery_DoubleRecoverReverts() public {
         uint256 amount = 50e6;
-        _mintAndDeliver(amount);
+        _fundExecutor(amount);
 
         escrow.setRevert(true, "paused");
         bytes32 reqHash = keccak256("req_double");
-        _callExecuteData(reqHash, amount, _encodeCashOutParams(USER, amount));
+        _callFundedDelivery(reqHash, amount, _encodeCashOutParams(USER, amount));
 
         vm.prank(USER);
         relay.recoverFailed(reqHash);
@@ -388,7 +396,7 @@ contract CashOutRelayTest is Test {
 
         vm.prank(BUNGEE);
         vm.expectRevert(abi.encodeWithSelector(CashOutRelay.WrongToken.selector, wrongToken, address(usdc)));
-        relay.executeData(keccak256("req_wrong"), amounts, tokens, callData);
+        relay.executeFundedDelivery(keccak256("req_wrong"), amounts, tokens, callData);
     }
 
     function testEdge_ZeroAmount_Reverts() public {
@@ -399,12 +407,12 @@ contract CashOutRelayTest is Test {
 
         vm.prank(BUNGEE);
         vm.expectRevert(CashOutRelay.ZeroAmount.selector);
-        relay.executeData(keccak256("req_zero"), amounts, tokens, _encodeCashOutParams(USER, 0));
+        relay.executeFundedDelivery(keccak256("req_zero"), amounts, tokens, _encodeCashOutParams(USER, 0));
     }
 
     function testEdge_ZeroDepositor_Reverts() public {
         uint256 amount = 50e6;
-        _mintAndDeliver(amount);
+        _fundExecutor(amount);
 
         bytes memory callData = _encodeCashOutParams(address(0), amount);
 
@@ -415,13 +423,15 @@ contract CashOutRelayTest is Test {
 
         vm.prank(BUNGEE);
         vm.expectRevert(CashOutRelay.ZeroDepositor.selector);
-        relay.executeData(keccak256("req_zero_dep"), amounts, tokens, callData);
+        relay.executeFundedDelivery(keccak256("req_zero_dep"), amounts, tokens, callData);
     }
 
     function testEdge_EmptyAmounts_Reverts() public {
         vm.prank(BUNGEE);
         vm.expectRevert(CashOutRelay.ZeroAmount.selector);
-        relay.executeData(keccak256("req_empty"), new uint256[](0), new address[](0), _encodeCashOutParams(USER, 50e6));
+        relay.executeFundedDelivery(
+            keccak256("req_empty"), new uint256[](0), new address[](0), _encodeCashOutParams(USER, 50e6)
+        );
     }
 
     /*═══════════════════════ ADMIN ═══════════════════════*/
@@ -480,9 +490,9 @@ contract CashOutRelayTest is Test {
     function testSecurity_AttackerCannotStealFailedDeposits() public {
         // User's deposit fails — 50 USDC held in relay
         uint256 amount = 50e6;
-        _mintAndDeliver(amount);
+        _fundExecutor(amount);
         escrow.setRevert(true, "paused");
-        _callExecuteData(keccak256("req_victim"), amount, _encodeCashOutParams(USER, amount));
+        _callFundedDelivery(keccak256("req_victim"), amount, _encodeCashOutParams(USER, amount));
 
         assertEq(usdc.balanceOf(address(relay)), amount, "Relay holds user's USDC");
 
@@ -501,7 +511,7 @@ contract CashOutRelayTest is Test {
         // caller is rejected before the balance check even runs — defense in depth over the
         // prior `available == 0` guard (which alone protected only already-reserved funds).
         vm.expectRevert(CashOutRelay.NotAuthorizedExecutor.selector);
-        relay.executeData(keccak256("req_attack"), amounts, tokens, _encodeCashOutParams(attacker, amount));
+        relay.executeFundedDelivery(keccak256("req_attack"), amounts, tokens, _encodeCashOutParams(attacker, amount));
 
         // User's recovery is still intact
         vm.prank(USER);
@@ -512,9 +522,9 @@ contract CashOutRelayTest is Test {
     function testSecurity_EmergencyRecoverCannotDrainUserFunds() public {
         // User's deposit fails — 50 USDC held
         uint256 amount = 50e6;
-        _mintAndDeliver(amount);
+        _fundExecutor(amount);
         escrow.setRevert(true, "paused");
-        _callExecuteData(keccak256("req_held"), amount, _encodeCashOutParams(USER, amount));
+        _callFundedDelivery(keccak256("req_held"), amount, _encodeCashOutParams(USER, amount));
 
         // Extra 20 USDC accidentally sent to relay
         usdc.mint(address(relay), 20e6);
@@ -537,14 +547,14 @@ contract CashOutRelayTest is Test {
 
     function testSecurity_RequestHashCollisionBlocked() public {
         // Two deposits fail with the same requestHash
-        _mintAndDeliver(50e6);
+        _fundExecutor(50e6);
         escrow.setRevert(true, "paused");
-        _callExecuteData(keccak256("collision"), 50e6, _encodeCashOutParams(USER, 50e6));
+        _callFundedDelivery(keccak256("collision"), 50e6, _encodeCashOutParams(USER, 50e6));
 
         // Second call with same hash — should revert
-        _mintAndDeliver(30e6);
-        vm.expectRevert(CashOutRelay.RequestHashAlreadyFailed.selector);
-        _callExecuteData(keccak256("collision"), 30e6, _encodeCashOutParams(address(0xBEEF), 30e6));
+        _fundExecutor(30e6);
+        vm.expectRevert(CashOutRelay.DeliveryAlreadyProcessed.selector);
+        _callFundedDelivery(keccak256("collision"), 30e6, _encodeCashOutParams(address(0xBEEF), 30e6));
 
         // First user's recovery is intact
         assertEq(relay.failedAmount(keccak256("collision")), 50e6, "First user amount preserved");
@@ -577,8 +587,8 @@ contract CashOutRelayTest is Test {
         tokens[0] = address(usdc);
 
         vm.prank(BUNGEE);
-        vm.expectRevert(abi.encodeWithSelector(CashOutRelay.InsufficientDelivery.selector, 50e6, 0));
-        relay.executeData(keccak256("no_delivery"), amounts, tokens, _encodeCashOutParams(USER, 50e6));
+        vm.expectRevert("insufficient balance");
+        relay.executeFundedDelivery(keccak256("no_delivery"), amounts, tokens, _encodeCashOutParams(USER, 50e6));
     }
 
     function testBalance_PartialDeliveryReverts() public {
@@ -591,21 +601,21 @@ contract CashOutRelayTest is Test {
         tokens[0] = address(usdc);
 
         vm.prank(BUNGEE);
-        vm.expectRevert(abi.encodeWithSelector(CashOutRelay.InsufficientDelivery.selector, 50e6, 30e6));
-        relay.executeData(keccak256("partial"), amounts, tokens, _encodeCashOutParams(USER, 50e6));
+        vm.expectRevert("insufficient balance");
+        relay.executeFundedDelivery(keccak256("partial"), amounts, tokens, _encodeCashOutParams(USER, 50e6));
     }
 
     function testBalance_SuccessiveCallsOnlyUseFreshFunds() public {
         // First call: deliver and deposit 50 USDC
-        _mintAndDeliver(50e6);
-        _callExecuteData(keccak256("req1"), 50e6, _encodeCashOutParams(USER, 50e6));
+        _fundExecutor(50e6);
+        _callFundedDelivery(keccak256("req1"), 50e6, _encodeCashOutParams(USER, 50e6));
 
         // Relay should be empty
         assertEq(usdc.balanceOf(address(relay)), 0, "Empty after first deposit");
 
         // Second call: deliver fresh 30 USDC
-        _mintAndDeliver(30e6);
-        _callExecuteData(keccak256("req2"), 30e6, _encodeCashOutParams(address(0xBEEF), 30e6));
+        _fundExecutor(30e6);
+        _callFundedDelivery(keccak256("req2"), 30e6, _encodeCashOutParams(address(0xBEEF), 30e6));
 
         assertEq(escrow.depositCount(), 2, "Two deposits created");
     }
@@ -616,10 +626,10 @@ contract CashOutRelayTest is Test {
         escrow.setRevert(true, "paused");
 
         // Two failures
-        _mintAndDeliver(50e6);
-        _callExecuteData(keccak256("f1"), 50e6, _encodeCashOutParams(USER, 50e6));
-        _mintAndDeliver(30e6);
-        _callExecuteData(keccak256("f2"), 30e6, _encodeCashOutParams(address(0xBEEF), 30e6));
+        _fundExecutor(50e6);
+        _callFundedDelivery(keccak256("f1"), 50e6, _encodeCashOutParams(USER, 50e6));
+        _fundExecutor(30e6);
+        _callFundedDelivery(keccak256("f2"), 30e6, _encodeCashOutParams(address(0xBEEF), 30e6));
 
         assertEq(relay.totalFailedAmount(), 80e6, "Total failed = 80 USDC");
 
@@ -682,7 +692,7 @@ contract CashOutRelayTest is Test {
         });
 
         vm.prank(OWNER);
-        relay.completeCashOut(message, attestation, params);
+        relay.completeFundedCashOut(message, attestation, amount, params);
 
         // Escrow should have the deposit, owned by USER
         assertEq(escrow.depositCount(), 1, "Deposit created");
@@ -709,7 +719,7 @@ contract CashOutRelayTest is Test {
         address attacker = address(0xBAD1);
         vm.prank(attacker);
         vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, attacker));
-        relay.completeCashOut(message, hex"CAFE", params);
+        relay.completeFundedCashOut(message, hex"CAFE", 10e6, params);
     }
 
     function testCCTP_TransmitterReverts_FailsCleanly() public {
@@ -727,7 +737,7 @@ contract CashOutRelayTest is Test {
 
         vm.prank(OWNER);
         vm.expectRevert("CCTP: invalid attestation");
-        relay.completeCashOut(message, hex"CAFE", params);
+        relay.completeFundedCashOut(message, hex"CAFE", 10e6, params);
     }
 
     function testCCTP_ReplayBlocked() public {
@@ -745,12 +755,12 @@ contract CashOutRelayTest is Test {
 
         // First call succeeds
         vm.prank(OWNER);
-        relay.completeCashOut(message, hex"CAFE", params);
+        relay.completeFundedCashOut(message, hex"CAFE", amount, params);
 
-        // Replay reverts (mock has nonce tracking)
+        // The relay rejects replays before calling the transmitter.
         vm.prank(OWNER);
-        vm.expectRevert("CCTP: already received");
-        relay.completeCashOut(message, hex"CAFE", params);
+        vm.expectRevert(CashOutRelay.DeliveryAlreadyProcessed.selector);
+        relay.completeFundedCashOut(message, hex"CAFE", amount, params);
     }
 
     function testCCTP_EscrowFails_RecoveryWorks() public {
@@ -768,7 +778,7 @@ contract CashOutRelayTest is Test {
         });
 
         vm.prank(OWNER);
-        relay.completeCashOut(message, hex"CAFE", params);
+        relay.completeFundedCashOut(message, hex"CAFE", amount, params);
 
         // USDC held in relay, tracked for recovery
         bytes32 reqHash = keccak256(message);
@@ -785,9 +795,9 @@ contract CashOutRelayTest is Test {
 
     function testCCTP_BalanceMathCorrectWithExistingFailedDeposits() public {
         // First: create a failed deposit via Bungee path (50 USDC held)
-        _mintAndDeliver(50e6);
+        _fundExecutor(50e6);
         escrow.setRevert(true, "paused");
-        _callExecuteData(keccak256("bungee_fail"), 50e6, _encodeCashOutParams(address(0xBEEF), 50e6));
+        _callFundedDelivery(keccak256("bungee_fail"), 50e6, _encodeCashOutParams(address(0xBEEF), 50e6));
         assertEq(relay.totalFailedAmount(), 50e6);
 
         // Now: CCTP cashout should succeed independently (no interference from held funds)
@@ -805,7 +815,7 @@ contract CashOutRelayTest is Test {
         });
 
         vm.prank(OWNER);
-        relay.completeCashOut(message, hex"CAFE", params);
+        relay.completeFundedCashOut(message, hex"CAFE", cctpAmount, params);
 
         // CCTP deposit should work, Bungee recovery still intact
         assertEq(escrow.depositCount(), 1, "CCTP deposit created");
@@ -813,13 +823,11 @@ contract CashOutRelayTest is Test {
         assertEq(relay.failedDepositor(keccak256("bungee_fail")), address(0xBEEF), "Bungee recovery intact");
     }
 
-    /*═══════════════════════ H-01: executeData ACCESS CONTROL ═══════════════════════*/
+    /*═══════════════════════ H-01: FUNDED BRIDGE ACCESS CONTROL ═══════════════════════*/
 
-    /// @notice H-01: an arbitrary caller (not the trusted Bungee executor, not the owner)
-    ///         cannot call executeData and redirect freshly-bridged USDC.
-    function testH01_AttackerCannotCallExecuteData() public {
+    function testFundedBridge_UnauthorizedCallerRejected() public {
         uint256 amount = 50e6;
-        _mintAndDeliver(amount); // fresh, not-yet-assigned USDC sits in the relay
+        _fundExecutor(amount); // funds sit with the configured executor
 
         address attacker = address(0xA77AC6);
         uint256[] memory amounts = new uint256[](1);
@@ -830,121 +838,110 @@ contract CashOutRelayTest is Test {
         // Attacker tries to mint the deposit to themselves — rejected by the executor gate.
         vm.prank(attacker);
         vm.expectRevert(CashOutRelay.NotAuthorizedExecutor.selector);
-        relay.executeData(keccak256("req_attack"), amounts, tokens, _encodeCashOutParams(attacker, amount));
+        relay.executeFundedDelivery(keccak256("req_attack"), amounts, tokens, _encodeCashOutParams(attacker, amount));
 
         // Funds untouched, no deposit created.
         assertEq(escrow.depositCount(), 0, "No deposit created by attacker");
-        assertEq(usdc.balanceOf(address(relay)), amount, "USDC still held");
+        assertEq(usdc.balanceOf(BUNGEE), amount, "USDC still held");
     }
 
-    /// @notice H-01: the trusted Bungee executor can call executeData (happy path).
-    function testH01_BungeeExecutorCanCallExecuteData() public {
+    function testFundedBridge_AuthorizedExecutorCanSettle() public {
         uint256 amount = 50e6;
-        _mintAndDeliver(amount);
+        _fundExecutor(amount);
 
         // BUNGEE is the registered executor (set in setUp).
-        _callExecuteData(keccak256("req_bungee"), amount, _encodeCashOutParams(USER, amount));
+        _callFundedDelivery(keccak256("req_bungee"), amount, _encodeCashOutParams(USER, amount));
 
         assertEq(escrow.depositCount(), 1, "Deposit created by bungee executor");
         (address depositor,,,,,) = escrow.deposits(0);
         assertEq(depositor, USER, "Deposit owned by intended user");
     }
 
-    /// @notice H-01: the owner is also authorized to call executeData (operational fallback).
-    function testH01_OwnerCanCallExecuteData() public {
-        uint256 amount = 50e6;
-        _mintAndDeliver(amount);
-
-        uint256[] memory amounts = new uint256[](1);
-        amounts[0] = amount;
-        address[] memory tokens = new address[](1);
-        tokens[0] = address(usdc);
-
+    function testFundedBridge_OnlyConfiguredAdapter() public {
         vm.prank(OWNER);
-        relay.executeData(keccak256("req_owner"), amounts, tokens, _encodeCashOutParams(USER, amount));
-
-        assertEq(escrow.depositCount(), 1, "Owner can drive executeData");
-    }
-
-    /// @notice H-01: setBungeeExecutor is owner-gated and rejects the zero address.
-    function testH01_SetBungeeExecutorAuth() public {
-        address newExec = address(0xB00B00);
-
-        // Non-owner cannot set.
-        address attacker = address(0xA77AC6);
-        vm.prank(attacker);
-        vm.expectRevert(abi.encodeWithSelector(OwnableUpgradeable.OwnableUnauthorizedAccount.selector, attacker));
-        relay.setBungeeExecutor(newExec);
-
-        // Zero address rejected.
+        relay.setBungeeExecutor(BUNGEE);
         vm.prank(OWNER);
-        vm.expectRevert(CashOutRelay.ZeroAddress.selector);
-        relay.setBungeeExecutor(address(0));
-
-        // Owner can rotate, event fires, old executor loses access.
-        vm.expectEmit(true, true, false, true);
-        emit CashOutRelay.BungeeExecutorSet(BUNGEE, newExec);
-        vm.prank(OWNER);
-        relay.setBungeeExecutor(newExec);
-        assertEq(relay.bungeeExecutor(), newExec, "Executor rotated");
-
-        // Old executor is now unauthorized.
-        _mintAndDeliver(10e6);
-        uint256[] memory amounts = new uint256[](1);
-        amounts[0] = 10e6;
-        address[] memory tokens = new address[](1);
-        tokens[0] = address(usdc);
-        vm.prank(BUNGEE);
+        relay.setFundedBridgeExecutor(address(0));
         vm.expectRevert(CashOutRelay.NotAuthorizedExecutor.selector);
-        relay.executeData(keccak256("stale"), amounts, tokens, _encodeCashOutParams(USER, 10e6));
+        _callFundedDelivery(keccak256("disabled"), 10e6, _encodeCashOutParams(USER, 10e6));
     }
 
     /*═══════════════════════ L-47: AMOUNT RECONCILIATION ═══════════════════════*/
 
-    /// @notice L-47: when the bridge over-delivers, executeData deposits the FULL freshly
-    ///         delivered balance (not just the claimed amounts[0]), so no surplus is left
-    ///         untracked/drainable.
-    function testL47_OverDeliveryReconciledToActualBalance() public {
-        uint256 claimed = 50e6; // what Bungee reports in amounts[0]
-        uint256 delivered = 52e6; // what actually landed (surplus buffer)
-        _mintAndDeliver(delivered);
+    function testFundedBridge_LeavesUnallocatedFundsAndRejectsReplay() public {
+        uint256 amount = 50e6;
+        bytes32 delivery = keccak256("delivery");
+        usdc.mint(address(relay), 2e6);
+        _fundExecutor(amount);
+        _callFundedDelivery(delivery, amount, _encodeCashOutParams(USER, amount));
+        (address depositor, uint256 deposited,,,,) = escrow.deposits(0);
+        assertEq(depositor, USER);
+        assertEq(deposited, amount);
+        assertEq(usdc.balanceOf(address(relay)), 2e6);
 
-        uint256[] memory amounts = new uint256[](1);
-        amounts[0] = claimed;
-        address[] memory tokens = new address[](1);
-        tokens[0] = address(usdc);
+        _fundExecutor(amount);
+        vm.expectRevert(CashOutRelay.DeliveryAlreadyProcessed.selector);
+        _callFundedDelivery(delivery, amount, _encodeCashOutParams(USER, amount));
+        assertEq(usdc.balanceOf(BUNGEE), amount);
+    }
 
+    function testLegacyPushAndManualSelectorsRejectPooledFunds() public {
+        usdc.mint(address(relay), 4e6);
         vm.prank(BUNGEE);
-        relay.executeData(keccak256("over"), amounts, tokens, _encodeCashOutParams(USER, claimed));
+        vm.expectRevert(CashOutRelay.LegacyDeliveryDisabled.selector);
+        relay.executeData(keccak256("legacy"), new uint256[](0), new address[](0), "");
+        vm.prank(OWNER);
+        vm.expectRevert(CashOutRelay.LegacyDeliveryDisabled.selector);
+        relay.createDepositFromBalance(_decodeParams(USER));
+        assertEq(usdc.balanceOf(address(relay)), 4e6);
+    }
 
-        // Deposit funded with the actual delivered balance, not the claimed amount.
-        (, uint256 depAmount,,, uint256 minIntent, uint256 maxIntent) = escrow.deposits(0);
-        assertEq(depAmount, delivered, "Deposit uses actual delivered balance");
-        assertEq(minIntent, delivered, "Intent range pinned to delivered");
-        assertEq(maxIntent, delivered, "Intent range pinned to delivered");
-        // No surplus stranded in the relay.
-        assertEq(usdc.balanceOf(address(relay)), 0, "No untracked surplus left behind");
+    function testEscrowReturningWithoutDebitCreatesRecovery() public {
+        uint256 amount = 20e6;
+        bytes32 delivery = keccak256("no debit");
+        escrow.setSkipDebit();
+        _fundExecutor(amount);
+        _callFundedDelivery(delivery, amount, _encodeCashOutParams(USER, amount));
+        assertEq(relay.failedDepositor(delivery), USER);
+        assertEq(relay.failedAmount(delivery), amount);
+        assertEq(usdc.allowance(address(relay), address(escrow)), 0);
+
+        vm.prank(USER);
+        relay.recoverFailed(delivery);
+        _fundExecutor(amount);
+        vm.expectRevert(CashOutRelay.DeliveryAlreadyProcessed.selector);
+        _callFundedDelivery(delivery, amount, _encodeCashOutParams(USER, amount));
+    }
+
+    function testCctp_AmountMismatchRollsBackReceipt() public {
+        bytes memory message = _buildCctpMessage(10e6);
+        usdc.mint(address(relay), 3e6);
+        vm.prank(OWNER);
+        vm.expectRevert(abi.encodeWithSelector(CashOutRelay.DeliveryAmountMismatch.selector, 12e6, 10e6));
+        relay.completeFundedCashOut(message, hex"CAFE", 12e6, _decodeParams(USER));
+        assertFalse(mockTransmitter.used(keccak256(message)));
+        assertEq(usdc.balanceOf(address(relay)), 3e6);
     }
 
     /// @notice L-47: reconciliation only touches FRESH funds — held recovery funds are
     ///         excluded from the deposited amount even when they inflate the raw balance.
     function testL47_ReconciliationExcludesHeldRecoveryFunds() public {
         // Seed a held failed deposit (30 USDC reserved for recovery).
-        _mintAndDeliver(30e6);
+        _fundExecutor(30e6);
         escrow.setRevert(true, "paused");
-        _callExecuteData(keccak256("held"), 30e6, _encodeCashOutParams(address(0xBEEF), 30e6));
+        _callFundedDelivery(keccak256("held"), 30e6, _encodeCashOutParams(address(0xBEEF), 30e6));
         assertEq(relay.totalFailedAmount(), 30e6);
 
         // Now a fresh delivery of 50 arrives; escrow works again.
         escrow.setRevert(false, "");
-        _mintAndDeliver(50e6); // relay balance now 80, but only 50 is fresh
+        _fundExecutor(50e6); // 50 funded by the adapter independently of pooled reserves
 
         uint256[] memory amounts = new uint256[](1);
         amounts[0] = 50e6;
         address[] memory tokens = new address[](1);
         tokens[0] = address(usdc);
         vm.prank(BUNGEE);
-        relay.executeData(keccak256("fresh"), amounts, tokens, _encodeCashOutParams(USER, 50e6));
+        relay.executeFundedDelivery(keccak256("fresh"), amounts, tokens, _encodeCashOutParams(USER, 50e6));
 
         // Only the fresh 50 was deposited; the 30 held for recovery is untouched.
         (, uint256 depAmount,,,,) = escrow.deposits(0);
@@ -955,24 +952,21 @@ contract CashOutRelayTest is Test {
 
     /*═══════════════════════ M-16: NONCE-BASED requestHash ═══════════════════════*/
 
-    /// @notice M-16: two identical createDepositFromBalance calls (same depositor, same block)
+    /// @notice M-16: two identical createFundedDeposit calls (same depositor, same block)
     ///         produce DISTINCT requestHashes thanks to the monotonic nonce — the old
     ///         keccak256(depositor, block.timestamp) preimage would have collided.
     function testM16_NonceMonotonicity_DistinctRequestHashes() public {
+        usdc.mint(address(relay), 7e6);
         escrow.setRevert(true, "paused"); // force the failure path so requestHash is recorded
 
-        // First delivery + deposit-from-balance (nonce 0).
-        _mintAndDeliver(20e6);
-        vm.prank(OWNER);
-        relay.createDepositFromBalance(_decodeParams(USER));
+        // First delivery + funded deposit (nonce 0).
+        _fundManualDeposit();
         bytes32 hash0 = keccak256(abi.encode(address(relay), USER, uint256(0)));
         assertEq(relay.failedDepositor(hash0), USER, "First failure recorded under nonce-0 hash");
         assertEq(relay.depositNonce(), 1, "Nonce incremented to 1");
 
         // Second identical call in the SAME block, same depositor (nonce 1).
-        _mintAndDeliver(20e6);
-        vm.prank(OWNER);
-        relay.createDepositFromBalance(_decodeParams(USER));
+        _fundManualDeposit();
         bytes32 hash1 = keccak256(abi.encode(address(relay), USER, uint256(1)));
 
         assertTrue(hash0 != hash1, "Identical deposits yield distinct requestHashes");
@@ -980,16 +974,27 @@ contract CashOutRelayTest is Test {
         assertEq(relay.failedAmount(hash1), 20e6, "Second failure amount recorded");
         assertEq(relay.depositNonce(), 2, "Nonce incremented to 2");
         assertEq(relay.totalFailedAmount(), 40e6, "Both failures tracked - no collision revert");
+        vm.prank(USER);
+        relay.recoverFailed(hash0);
+        assertEq(usdc.balanceOf(USER), 20e6);
+        assertEq(relay.failedAmount(hash1), 20e6);
+        assertEq(usdc.balanceOf(address(relay)), 27e6);
     }
 
     /// @notice M-16: nonce advances on the SUCCESS path too, so a later failure can't collide
     ///         with a prior success's hash.
     function testM16_NonceAdvancesOnSuccess() public {
-        _mintAndDeliver(20e6);
-        vm.prank(OWNER);
-        relay.createDepositFromBalance(_decodeParams(USER));
+        _fundManualDeposit();
         assertEq(escrow.depositCount(), 1, "Success path ran");
         assertEq(relay.depositNonce(), 1, "Nonce advanced on success");
+    }
+
+    function _fundManualDeposit() internal {
+        usdc.mint(USER, 20e6);
+        vm.startPrank(USER);
+        usdc.approve(address(relay), 20e6);
+        relay.createFundedDeposit(20e6, _decodeParams(USER));
+        vm.stopPrank();
     }
 
     function _decodeParams(address depositor) internal pure returns (CashOutRelay.CashOutParams memory) {

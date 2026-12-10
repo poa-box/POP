@@ -52,7 +52,10 @@ contract PaymasterGracePeriodTest is Test {
     bytes32 subjectKey;
 
     function setUp() public {
-        vm.createSelectFork("hoodi");
+        // Account-scoped grace tests only use the deployed EntryPoint's deposit accounting.
+        bytes memory runtime = vm.parseBytes(vm.trim(vm.readFile("test/fixtures/entrypoint-v07-runtime.hex")));
+        assertEq(keccak256(runtime), 0x8db5ff695839d655407cc8490bb7a5d82337a86a6b39c3f0258aa6c3b582fc58);
+        vm.etch(ENTRY_POINT, runtime);
 
         // Deploy PaymasterHub behind a UUPS proxy
         PaymasterHub impl = new PaymasterHub();
@@ -569,15 +572,15 @@ contract PaymasterGracePeriodTest is Test {
         assertGt(fin.spent, 0, "Deposits should accumulate over ops");
     }
 
-    /*═══════════════════════ POSTOP FALLBACK TESTS ═══════════════════════*/
+    /*═══════════════════════ REVERTED EXECUTION SETTLEMENT TESTS ═══════════════════════*/
 
-    /// @dev Helper to call postOp in postOpReverted mode
-    function _postOpReverted(bytes memory context, uint256 actualGasCost) internal {
+    /// @dev Settle an ordinary execution revert using the first callback
+    function _settleRevertedExecution(bytes memory context, uint256 actualGasCost) internal {
         vm.prank(ENTRY_POINT);
-        paymaster.postOp(IPaymaster.PostOpMode.postOpReverted, context, actualGasCost, 0);
+        paymaster.postOp(IPaymaster.PostOpMode.opReverted, context, actualGasCost, 0);
     }
 
-    function testPostOpFallback_FundedOrg_ChargesDeposits_NoSolidarityCount() public {
+    function testRevertedExecution_FundedOrg_ChargesDeposits_NoSolidarityCount() public {
         _depositForOrg(1 ether); // Tier 4
 
         PaymasterHub.OrgFinancials memory finStart = _getFinancials();
@@ -588,24 +591,26 @@ contract PaymasterGracePeriodTest is Test {
 
         (bytes memory context,) = _validate(userOp, maxCost);
 
-        // Simulate postOp revert → fallback path
-        _postOpReverted(context, 0.002 ether);
+        // Settle a reverted account call
+        _settleRevertedExecution(context, 0.002 ether);
 
         PaymasterHub.OrgFinancials memory finAfter = _getFinancials();
         uint256 solidarityAfter = _getSolidarity().balance;
 
         // Funded org: deposits should be charged (spent increases from pre-validation baseline)
-        assertGt(finAfter.spent, finStart.spent, "Deposits should be charged in fallback");
+        assertGt(finAfter.spent, finStart.spent, "Deposits should be charged on reverted execution");
         // Solidarity should NOT be counted (funded org, solidarity didn't pay the gas)
         assertEq(finAfter.solidarityUsedThisPeriod, 0, "solidarityUsedThisPeriod should stay 0 for funded org");
         // L-28: a FUNDED grace org self-funds, so the 1% solidarity fee is not circular and MUST
-        // be collected in the fallback path too (only genuinely unfunded grace orgs skip the fee).
+        // be collected in the reverted execution path too (only genuinely unfunded grace orgs skip the fee).
         // Solidarity balance therefore increases by exactly the fee on the actual gas cost.
         uint256 expectedFee = (0.002 ether * uint256(_getSolidarity().feePercentageBps)) / 10000;
-        assertEq(solidarityAfter, solidarityBefore + expectedFee, "funded fallback should credit the 1% fee (L-28)");
+        assertEq(
+            solidarityAfter, solidarityBefore + expectedFee, "funded reverted execution should credit the 1% fee (L-28)"
+        );
     }
 
-    function testPostOpFallback_UnfundedGraceOrg_NoPhantomDebt() public {
+    function testRevertedExecution_UnfundedGraceOrg_NoPhantomDebt() public {
         // Unfunded grace org — no deposits
         uint256 maxCost = 0.005 ether;
         PackedUserOperation memory userOp = _buildUserOp(SENDER, maxCost);
@@ -615,17 +620,17 @@ contract PaymasterGracePeriodTest is Test {
         PaymasterHub.OrgFinancials memory finBefore = _getFinancials();
         assertEq(finBefore.deposited, 0, "Should have no deposits");
 
-        _postOpReverted(context, 0.002 ether);
+        _settleRevertedExecution(context, 0.002 ether);
 
         PaymasterHub.OrgFinancials memory finAfter = _getFinancials();
 
         // Key assertion: spent should NOT exceed deposited (no phantom debt)
         assertLe(finAfter.spent, finAfter.deposited, "spent should not exceed deposited (no phantom debt)");
-        // solidarityUsedThisPeriod should be incremented (solidarity paid via clamped deduction)
+        // solidarityUsedThisPeriod should be incremented (solidarity funded the gas)
         assertGt(finAfter.solidarityUsedThisPeriod, 0, "solidarityUsedThisPeriod should increase for unfunded");
     }
 
-    function testPostOpFallback_PartiallyFunded_SplitsCorrectly() public {
+    function testRevertedExecution_BelowMinimumUsesGraceSubsidy() public {
         // Deposit less than what the op costs
         _depositForOrg(0.001 ether);
 
@@ -636,22 +641,19 @@ contract PaymasterGracePeriodTest is Test {
 
         uint256 solidarityBefore = _getSolidarity().balance;
 
-        _postOpReverted(context, 0.003 ether);
+        _settleRevertedExecution(context, 0.003 ether);
 
         PaymasterHub.OrgFinancials memory finAfter = _getFinancials();
         uint256 solidarityAfter = _getSolidarity().balance;
 
-        // Deposits should be drawn down (partially covers the cost)
-        assertGt(finAfter.spent, 0, "Deposits should be partially used");
-        // Solidarity should cover the remainder
-        assertLt(solidarityAfter, solidarityBefore, "Solidarity should cover remainder");
-        // solidarityUsedThisPeriod should track the solidarity portion
-        assertGt(finAfter.solidarityUsedThisPeriod, 0, "solidarityUsedThisPeriod should track solidarity portion");
+        assertEq(finAfter.spent, 0, "Below-minimum org retains its deposit during grace");
+        assertEq(solidarityAfter, solidarityBefore + 0.002 ether, "Return unused prefund");
+        assertEq(finAfter.solidarityUsedThisPeriod, 0.003 ether, "Grace subsidy covers the gas");
     }
 
     /*═══════════════════════ PERIOD RESET TESTS ═══════════════════════*/
 
-    function testPeriodReset_DepositCrossesThreshold() public {
+    function testPeriodUsagePersistsWhenDepositCrossesThreshold() public {
         // Start unfunded, use some grace subsidy
         uint256 maxCost = 0.005 ether;
         PackedUserOperation memory userOp = _buildUserOp(SENDER, maxCost);
@@ -661,11 +663,11 @@ contract PaymasterGracePeriodTest is Test {
         PaymasterHub.OrgFinancials memory finBefore = _getFinancials();
         assertGt(finBefore.solidarityUsedThisPeriod, 0, "Should have solidarity usage");
 
-        // Deposit crosses minDepositRequired → triggers period reset
+        // Deposit crosses minDepositRequired during the same period
         _depositForOrg(MIN_DEPOSIT_REQUIRED);
 
         PaymasterHub.OrgFinancials memory finAfter = _getFinancials();
-        assertEq(finAfter.solidarityUsedThisPeriod, 0, "solidarityUsedThisPeriod should reset on deposit");
+        assertEq(finAfter.solidarityUsedThisPeriod, finBefore.solidarityUsedThisPeriod);
     }
 
     function testPeriodReset_TimeBasedAfter90Days() public {
@@ -818,10 +820,10 @@ contract PaymasterGracePeriodTest is Test {
         assertGt(fin.spent, 0, "Deposits should be used for both ops");
     }
 
-    /*═══════════════════════ FALLBACK ACCOUNTING PRECISION ═══════════════════════*/
+    /*═══════════════════════ REVERTED EXECUTION ACCOUNTING PRECISION ═══════════════════════*/
 
-    function testPostOpFallback_FullyFunded_PostGrace_FeeCollected() public {
-        // Post-grace fully funded fallback should collect solidarity fee correctly
+    function testRevertedExecution_FullyFunded_PostGrace_FeeCollected() public {
+        // Post-grace fully funded reverted execution should collect solidarity fee correctly
         _depositForOrg(1 ether);
         vm.warp(block.timestamp + uint256(GRACE_DAYS) * 1 days + 1);
 
@@ -832,23 +834,24 @@ contract PaymasterGracePeriodTest is Test {
         PaymasterHub.OrgFinancials memory finStart = _getFinancials();
 
         (bytes memory context,) = _validate(userOp, maxCost);
-        _postOpReverted(context, 0.002 ether);
+        _settleRevertedExecution(context, 0.002 ether);
 
         uint256 solidarityAfter = _getSolidarity().balance;
         PaymasterHub.OrgFinancials memory finAfter = _getFinancials();
 
         // Post-grace: 1% fee = 0.00002 ETH should be collected
         uint256 expectedFee = (0.002 ether * 100) / 10000; // 1%
-        assertEq(solidarityAfter, solidarityBefore + expectedFee, "Solidarity should gain fee from funded fallback");
+        assertEq(
+            solidarityAfter, solidarityBefore + expectedFee, "Solidarity should gain fee from funded reverted execution"
+        );
         // Org should pay actualGasCost + fee
         assertEq(finAfter.spent - finStart.spent, 0.002 ether + expectedFee, "Org pays actualCost + fee");
-        // No solidarity matching used in fallback
-        assertEq(finAfter.solidarityUsedThisPeriod, 0, "No solidarity matching in funded fallback");
+        // No solidarity matching used on reverted execution
+        assertEq(finAfter.solidarityUsedThisPeriod, 0, "No solidarity matching for this deposit tier");
     }
 
-    function testPostOpFallback_PartiallyFunded_PostGrace_NoFee() public {
-        // Post-grace partially funded: deposit >= minDeposit to pass validation,
-        // but < actualGasCost + fee so fallback enters partial path.
+    function testRevertedExecution_PartiallyFunded_PostGrace_MatchAndFee() public {
+        // Post-grace, the precharged match covers half the gas and leaves room for a fee.
         _depositForOrg(MIN_DEPOSIT_REQUIRED); // 0.003 ether
         vm.warp(block.timestamp + uint256(GRACE_DAYS) * 1 days + 1);
 
@@ -858,20 +861,17 @@ contract PaymasterGracePeriodTest is Test {
 
         uint256 solidarityBefore = _getSolidarity().balance;
         PaymasterHub.OrgFinancials memory finStart = _getFinancials();
-        uint256 startDepositAvail = finStart.deposited > finStart.spent ? finStart.deposited - finStart.spent : 0;
 
         (bytes memory context,) = _validate(userOp, maxCost);
-        _postOpReverted(context, actualCost);
+        _settleRevertedExecution(context, actualCost);
 
         uint256 solidarityAfter = _getSolidarity().balance;
         PaymasterHub.OrgFinancials memory fin = _getFinancials();
 
-        // Solidarity should DECREASE (absorbed the remainder), NO fee credited back
-        assertLt(solidarityAfter, solidarityBefore, "Solidarity decreases for partially funded fallback");
-        // solidarityUsedThisPeriod tracks only the solidarity portion
-        uint256 expectedSolidarityUsed = actualCost - startDepositAvail;
-        assertEq(fin.solidarityUsedThisPeriod, expectedSolidarityUsed, "solidarityUsed = actualCost - deposits");
-        // Net accounting: deposits lost + solidarity lost = actualGasCost (no fee leak)
+        uint256 matchAmount = actualCost / 2;
+        uint256 expectedFee = actualCost * _getSolidarity().feePercentageBps / 10_000;
+        assertEq(fin.solidarityUsedThisPeriod, matchAmount);
+        assertEq(solidarityAfter, solidarityBefore - matchAmount + expectedFee);
         uint256 depositsUsed = fin.spent - finStart.spent;
         uint256 solidarityUsed = solidarityBefore - solidarityAfter;
         assertEq(depositsUsed + solidarityUsed, actualCost, "Total accounting = actualGasCost exactly (no fee leak)");

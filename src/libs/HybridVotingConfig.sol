@@ -3,6 +3,7 @@ pragma solidity ^0.8.30;
 
 import "../HybridVoting.sol";
 import "./VotingErrors.sol";
+import {BallotPolicy} from "./BallotPolicy.sol";
 import {SubjectSet} from "./SubjectSet.sol";
 
 library HybridVotingConfig {
@@ -31,11 +32,18 @@ library HybridVotingConfig {
         if (newClasses.length == 0) revert VotingErrors.InvalidClassCount();
         if (newClasses.length > MAX_CLASSES) revert VotingErrors.TooManyClasses();
 
+        HybridVoting.Layout storage l = _layout();
         uint256 totalSlice;
         for (uint256 i; i < newClasses.length;) {
             HybridVoting.ClassConfig calldata c = newClasses[i];
             if (c.slicePct == 0 || c.slicePct > 100) revert VotingErrors.InvalidSliceSum();
             totalSlice += c.slicePct;
+            if (BallotPolicy.layout().usedForBinding) {
+                BallotPolicy.checkSubjects(l.membershipAuthority, l.classSubject[l.classIdOfIdx[i]], c.hatIds);
+                if (c.strategy == HybridVoting.ClassStrategy.ERC20_BAL) {
+                    BallotPolicy.checkAsset(c.asset, uint64(block.number - 1));
+                }
+            }
 
             if (c.strategy == HybridVoting.ClassStrategy.ERC20_BAL) {
                 if (c.asset == address(0)) revert VotingErrors.ZeroAddress();
@@ -47,7 +55,6 @@ library HybridVotingConfig {
 
         if (totalSlice != 100) revert VotingErrors.InvalidSliceSum();
 
-        HybridVoting.Layout storage l = _layout();
         delete l.classes;
         for (uint256 i; i < newClasses.length;) {
             l.classes.push(newClasses[i]);
@@ -67,6 +74,11 @@ library HybridVotingConfig {
         HybridVoting.Layout storage l = _layout();
         if (classIdx >= l.classes.length) revert VotingErrors.InvalidClassCount();
         SubjectSet.set(l.classes[classIdx].hatIds, hatId, true);
+        if (BallotPolicy.layout().usedForBinding) {
+            BallotPolicy.checkSubjects(
+                l.membershipAuthority, l.classSubject[l.classIdOfIdx[classIdx]], l.classes[classIdx].hatIds
+            );
+        }
         emit ClassHatSet(classIdx, hatId, true);
     }
 
@@ -77,6 +89,11 @@ library HybridVotingConfig {
         HybridVoting.Layout storage l = _layout();
         if (classIdx >= l.classes.length) revert VotingErrors.InvalidClassCount();
         SubjectSet.set(l.classes[classIdx].hatIds, hatId, false);
+        if (BallotPolicy.layout().usedForBinding) {
+            BallotPolicy.checkSubjects(
+                l.membershipAuthority, l.classSubject[l.classIdOfIdx[classIdx]], l.classes[classIdx].hatIds
+            );
+        }
         emit ClassHatSet(classIdx, hatId, false);
     }
 
@@ -93,6 +110,9 @@ library HybridVotingConfig {
         if (classId == 0) {
             classId = ++l.classSubjectSeq;
             l.classIdOfIdx[classIdx] = classId;
+        }
+        if (BallotPolicy.layout().usedForBinding && classIdx < l.classes.length) {
+            BallotPolicy.checkSubjects(l.membershipAuthority, subjectId, l.classes[classIdx].hatIds);
         }
         l.classSubject[classId] = subjectId;
         emit ClassSubjectSet(classId, classIdx, subjectId);

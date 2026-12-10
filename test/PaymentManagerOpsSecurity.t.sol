@@ -18,6 +18,7 @@ import {ERC20} from "@openzeppelin/contracts/token/ERC20/ERC20.sol";
  */
 contract PaymentManagerOpsSecurityTest is Test {
     PaymentManager public pm;
+    UpgradeableBeacon private paymentBeacon;
 
     address public executor = address(0x1);
     address public alice = address(0x2);
@@ -28,9 +29,9 @@ contract PaymentManagerOpsSecurityTest is Test {
 
     function setUp() public {
         PaymentManager impl = new PaymentManager();
-        UpgradeableBeacon beacon = new UpgradeableBeacon(address(impl), address(this));
+        paymentBeacon = new UpgradeableBeacon(address(impl), address(this));
         // revenue-share token address is irrelevant for these tests; use a nonzero placeholder.
-        pm = PaymentManager(payable(address(new BeaconProxy(address(beacon), ""))));
+        pm = PaymentManager(payable(address(new BeaconProxy(address(paymentBeacon), ""))));
         pm.initialize(executor, address(0xBEEF));
 
         vm.deal(address(pm), 100 ether);
@@ -204,6 +205,113 @@ contract PaymentManagerOpsSecurityTest is Test {
         vm.prank(alice);
         pm.claimMultiple(ids, amounts, proofs);
         assertEq(alice.balance, balBefore + 8 ether, "opted-out user must still batch-claim allocated funds");
+    }
+
+    function testPaidClaimDoesNotReserveUnrelatedFunds() public {
+        vm.roll(1_000);
+        bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(alice, 30 ether))));
+        vm.prank(executor);
+        uint256 id = pm.createDistribution(address(0), 80 ether, leaf, 500);
+        vm.prank(alice);
+        pm.claimDistribution(id, 30 ether, new bytes32[](0));
+
+        // 70 remains in custody, of which 50 is still owed by the first distribution.
+        vm.startPrank(executor);
+        uint256 second = pm.createDistribution(address(0), 20 ether, leaf, 500);
+        vm.expectRevert(IPaymentManager.InsufficientFunds.selector);
+        pm.withdraw(address(0), bob, 1);
+        pm.finalizeDistribution(id, 0);
+        pm.finalizeDistribution(second, 0);
+        vm.stopPrank();
+        assertEq(address(pm).balance, 0);
+    }
+
+    function testLegacyCommitmentReconciliationIsIdempotent() public {
+        vm.roll(1_000);
+        bytes32 leaf = keccak256(bytes.concat(keccak256(abi.encode(alice, 30 ether))));
+        vm.prank(executor);
+        uint256 id = pm.createDistribution(address(0), 80 ether, leaf, 500);
+        vm.prank(alice);
+        pm.claimDistribution(id, 30 ether, new bytes32[](0));
+
+        // Restore the appended fields to their pre-upgrade zero values. The original
+        // aggregate remains gross on both versions so an old finalizer stays compatible.
+        vm.store(address(pm), bytes32(_distBaseSlot(id) + 9), bytes32(0));
+        bytes32 tokenLedger = keccak256(abi.encode(address(0), uint256(STORAGE_SLOT) + 5));
+        vm.store(address(pm), tokenLedger, bytes32(0));
+        bytes32 commitment = keccak256(abi.encode(address(0), uint256(STORAGE_SLOT) + 4));
+        assertEq(uint256(vm.load(address(pm), commitment)), 80 ether);
+
+        pm.reconcileDistributionCommitment(id);
+        pm.reconcileDistributionCommitment(id);
+        assertEq(uint256(vm.load(address(pm), tokenLedger)), 30 ether);
+        vm.startPrank(executor);
+        pm.withdraw(address(0), bob, 20 ether);
+        pm.finalizeDistribution(id, 0);
+        vm.stopPrank();
+        pm.reconcileDistributionCommitment(id);
+        assertEq(uint256(vm.load(address(pm), commitment)), 0);
+    }
+
+    /// @dev Pinned gross-only predecessor compiled from fa37b3e7341c9225bdc1ab6a9ba94ee41a876c8d.
+    function testReferencePaymentRoundTrip() public {
+        bytes memory predecessor = vm.parseBytes(vm.trim(vm.readFile("test/fixtures/legacy-payment-manager.hex")));
+        assertEq(keccak256(predecessor), 0xd9b19e154306f998b91f52b88b637fbcd9bc8470a564943ac1a42d14c9125090);
+        address oldImpl;
+        assembly ("memory-safe") {
+            oldImpl := create(0, add(predecessor, 32), mload(predecessor))
+        }
+        assertGt(oldImpl.code.length, 0);
+        address current = paymentBeacon.implementation();
+        paymentBeacon = new UpgradeableBeacon(oldImpl, address(this));
+        pm = PaymentManager(
+            payable(address(
+                    new BeaconProxy(
+                        address(paymentBeacon), abi.encodeCall(PaymentManager.initialize, (executor, address(0xBEEF)))
+                    )
+                ))
+        );
+        vm.deal(address(pm), 100 ether);
+        vm.roll(1_000);
+        bytes32 root = keccak256(bytes.concat(keccak256(abi.encode(alice, 10 ether))));
+        vm.startPrank(executor);
+        uint256 first = pm.createDistribution(address(0), 40 ether, root, 500);
+        uint256 second = pm.createDistribution(address(0), 20 ether, root, 500);
+        vm.stopPrank();
+        vm.prank(alice);
+        pm.claimDistribution(first, 10 ether, new bytes32[](0));
+
+        paymentBeacon.upgradeTo(current);
+        uint256[] memory ids = new uint256[](1);
+        uint256[] memory amounts = new uint256[](1);
+        bytes32[][] memory proofs = new bytes32[][](1);
+        ids[0] = second;
+        amounts[0] = 10 ether;
+        proofs[0] = new bytes32[](0);
+        vm.prank(alice);
+        pm.claimMultiple(ids, amounts, proofs);
+        pm.reconcileDistributionCommitment(first);
+        vm.prank(executor);
+        pm.withdraw(address(0), bob, 40 ether);
+
+        paymentBeacon.upgradeTo(oldImpl);
+        vm.prank(executor);
+        pm.finalizeDistribution(first, 0);
+        // Replacing first with an equally large allocation leaves the gross token total unchanged.
+        vm.deal(address(pm), 100 ether);
+        vm.prank(executor);
+        uint256 third = pm.createDistribution(address(0), 40 ether, root, 500);
+
+        paymentBeacon.upgradeTo(current);
+        pm.reconcileDistributionCommitment(second);
+        vm.startPrank(executor);
+        vm.expectRevert(IPaymentManager.InsufficientFunds.selector);
+        pm.withdraw(address(0), bob, 50 ether + 1);
+        pm.withdraw(address(0), bob, 50 ether);
+        pm.finalizeDistribution(second, 0);
+        pm.finalizeDistribution(third, 0);
+        vm.stopPrank();
+        assertEq(address(pm).balance, 0);
     }
 
     /*──────────────────────────────────────────────────────────────────────────

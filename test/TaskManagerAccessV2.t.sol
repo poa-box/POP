@@ -20,6 +20,9 @@ import {AccessV2PermKeys} from "../src/libs/AccessV2PermKeys.sol";
 /// @dev Minimal ParticipationToken stand-in — TaskManager only needs a non-zero address at init and
 ///      calls `mint` on completion, which none of these permission-focused tests exercise.
 contract MockPToken {
+    function issuanceLimits() external pure returns (uint256, uint256, uint256) {
+        return (type(uint256).max, type(uint256).max, 0);
+    }
     function mint(address, uint256) external {}
 }
 
@@ -293,6 +296,8 @@ contract TaskManagerAccessV2Test is Test {
         );
 
         // alice lacks CREATE → cannot create a task.
+        vm.prank(executor);
+        tm.setConfig(TaskManager.ConfigKey.PROJECT_CAP, abi.encode(pid, uint256(10 ether)));
         vm.prank(alice);
         vm.expectRevert(TaskManager.Unauthorized.selector);
         tm.createTask(1 ether, bytes("m"), bytes32(0), pid, address(0), 0, false, 0, 0);

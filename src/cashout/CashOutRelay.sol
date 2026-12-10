@@ -17,10 +17,9 @@ import {
 /// @notice Receives USDC from Bungee bridge on Base and creates a ZKP2P deposit
 ///         owned by the user. One-click cashout: user sends USDC on Arbitrum,
 ///         relay creates a P2P sell order on Base, user receives fiat to Venmo.
-/// @dev Implements IBungeeExecutor interface for destination payload execution.
+/// @dev A separately configured adapter authenticates funded bridge deliveries.
 ///      Uses EscrowV2.depositTo() so the user owns the deposit directly.
-///      Security: verifies actual USDC delivery via balance snapshot to prevent
-///      theft of held funds from failed deposits.
+///      Each settlement is funded atomically by its authenticated delivery or payer.
 ///
 ///      Storage: migrated from sequential slots + `uint256[44] __gap` to ERC-7201
 ///      namespaced storage (audit L-45). Ownership migrated from a hand-rolled
@@ -92,8 +91,12 @@ contract CashOutRelay is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable
     error ZeroDepositor();
     error NoPendingRecovery();
     error NotOwner();
-    error InsufficientDelivery(uint256 expected, uint256 received);
-    error RequestHashAlreadyFailed();
+    error DeliveryAmountMismatch(uint256 expected, uint256 received);
+    error LegacyDeliveryDisabled();
+    error InvalidDelivery();
+    error DeliveryAlreadyProcessed();
+    error CctpReceiveFailed();
+    error EscrowAmountMismatch();
     error ZeroAddress();
     error NotAuthorizedExecutor();
     error WouldDrainRecoveryFunds();
@@ -106,8 +109,12 @@ contract CashOutRelay is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable
         address indexed depositor, bytes32 indexed requestHash, uint256 amount, bytes32 paymentMethod
     );
     event CashOutFailed(address indexed depositor, bytes32 indexed requestHash, uint256 amount, bytes reason);
+    event MigrationSurplusQuarantined(uint256 addedAmount, uint256 total);
+    event MigrationSurplusResolved(bytes32 indexed transferId, address indexed recipient, uint256 amount);
     event TokensRecovered(address indexed to, address indexed token, uint256 amount);
     event BungeeExecutorSet(address indexed previousExecutor, address indexed newExecutor);
+    event CctpMessageTransmitterSet(address indexed previousTransmitter, address indexed newTransmitter);
+    event FundedBridgeExecutorSet(address indexed previousExecutor, address indexed newExecutor);
 
     /*══════════════════════════════════ ERC-7201 STORAGE ══════════════════════════════════*/
 
@@ -119,16 +126,20 @@ contract CashOutRelay is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable
         address usdc;
         // CCTP MessageTransmitter on Base (for receiving CCTP messages)
         address cctpMessageTransmitter;
-        // Trusted Bungee executor/inbox address permitted to call executeData (audit H-01)
+        // Legacy Bungee executor configuration
         address bungeeExecutor;
-        // Monotonic per-contract nonce backing createDepositFromBalance requestHash (audit M-16)
+        // Monotonic per-contract nonce backing createFundedDeposit requestHash (audit M-16)
         uint256 depositNonce;
         // Tracks failed deposits for user recovery: requestHash → (depositor, amount)
         mapping(bytes32 => address) failedDepositor;
         mapping(bytes32 => uint256) failedAmount;
         // Total USDC held for failed deposit recovery. Prevents emergencyRecover from
-        // draining user funds and prevents executeData from using held funds.
+        // draining user funds and keeps recovery balances separate from new deliveries.
         uint256 totalFailedAmount;
+        // Append-only: retain delivery IDs after success, failure, and recovery.
+        mapping(bytes32 => bool) processedDelivery;
+        address fundedBridgeExecutor;
+        uint256 quarantinedUsdc; // Unattributed migration balance held separately from failed deliveries.
     }
 
     // keccak256("poa.cashoutrelay.storage")
@@ -186,12 +197,12 @@ contract CashOutRelay is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable
         return _layout().cctpMessageTransmitter;
     }
 
-    /// @notice Trusted Bungee executor address permitted to call executeData (audit H-01)
+    /// @notice Legacy Bungee executor configuration
     function bungeeExecutor() external view returns (address) {
         return _layout().bungeeExecutor;
     }
 
-    /// @notice Monotonic deposit nonce backing createDepositFromBalance requestHash (audit M-16)
+    /// @notice Monotonic deposit nonce backing createFundedDeposit requestHash (audit M-16)
     function depositNonce() external view returns (uint256) {
         return _layout().depositNonce;
     }
@@ -213,54 +224,59 @@ contract CashOutRelay is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable
 
     /*══════════════════════════════════ INTERFACE ══════════════════════════════════*/
 
-    /// @dev IBungeeExecutor interface. Called by Bungee after bridge completes.
-    ///      Gated to the trusted Bungee executor (or owner) so an attacker cannot
-    ///      redirect freshly-bridged, not-yet-assigned USDC to an attacker-owned
-    ///      ZKP2P deposit (audit H-01). Verifies actual USDC delivery via balance
-    ///      snapshot and reconciles against the real received amount (audit L-47).
-    ///      ASSUMPTION: bridge delivery and this call are atomic (Bungee delivers
-    ///      and calls executeData in the same transaction). If USDC ever lands
-    ///      between two calls (e.g. a manual transfer), the sweep below absorbs it
-    ///      into the in-flight deposit — do not adopt a non-atomic delivery flow.
-    function executeData(
+    /// @notice Legacy push callbacks cannot prove which tokens belong to a delivery.
+    function executeData(bytes32, uint256[] calldata, address[] calldata, bytes calldata) external payable {
+        revert LegacyDeliveryDisabled();
+    }
+
+    /// @notice Settle one USDC delivery through an authenticated, pull-capable bridge adapter.
+    /// @dev The configured executor must authenticate the bridge request ID, exact output amount
+    ///      and recipient payload together, and approve funds from that delivery for this call.
+    ///      Configure an adapter that exposes this operation only for verified bridge deliveries.
+    function executeFundedDelivery(
         bytes32 requestHash,
         uint256[] calldata amounts,
         address[] calldata tokens,
         bytes calldata callData
     ) external payable nonReentrant {
         Layout storage l = _layout();
-
-        // H-01: only the trusted Bungee executor (or owner) may drive deposit creation.
-        if (msg.sender != l.bungeeExecutor && msg.sender != owner()) revert NotAuthorizedExecutor();
-
+        if (msg.sender != l.fundedBridgeExecutor) revert NotAuthorizedExecutor();
         if (amounts.length == 0 || amounts[0] == 0) revert ZeroAmount();
         if (tokens.length == 0 || tokens[0] != l.usdc) {
             revert WrongToken(tokens.length > 0 ? tokens[0] : address(0), l.usdc);
         }
+        if (requestHash == bytes32(0) || amounts.length != 1 || tokens.length != 1) revert InvalidDelivery();
 
         CashOutParams memory params = abi.decode(callData, (CashOutParams));
-        if (params.depositor == address(0)) revert ZeroDepositor();
+        _claimDelivery(l, requestHash, params.depositor);
+        _pullDelivery(l, amounts[0]);
+        _settle(l, requestHash, params, amounts[0]);
+    }
 
-        uint256 expectedAmount = amounts[0];
+    function _claimDelivery(Layout storage l, bytes32 requestHash, address depositor) private {
+        if (depositor == address(0)) revert ZeroDepositor();
+        if (l.processedDelivery[requestHash] || l.failedDepositor[requestHash] != address(0)) {
+            revert DeliveryAlreadyProcessed();
+        }
+        l.processedDelivery[requestHash] = true;
+    }
 
-        // Verify actual USDC delivery: only use freshly-delivered funds, not held recovery funds.
-        // Available = total balance minus what's reserved for failed deposit recoveries.
-        uint256 available = IERC20(l.usdc).balanceOf(address(this)) - l.totalFailedAmount;
-        if (available < expectedAmount) revert InsufficientDelivery(expectedAmount, available);
+    function _pullDelivery(Layout storage l, uint256 amount) private {
+        IERC20 token = IERC20(l.usdc);
+        uint256 beforeBalance = token.balanceOf(address(this));
+        token.safeTransferFrom(msg.sender, address(this), amount);
+        _requireDeliveryAmount(token, beforeBalance, amount);
+    }
 
-        // L-47: reconcile the claimed amount against the actual delivered balance. The bridge
-        // may over-deliver (slippage buffer); depositing only `amounts[0]` would leave the surplus
-        // untracked and drainable. Use the full freshly-delivered balance so nothing is stranded.
-        uint256 amount = available;
+    function _requireDeliveryAmount(IERC20 token, uint256 beforeBalance, uint256 amount) private view {
+        uint256 received = token.balanceOf(address(this)) - beforeBalance;
+        if (received != amount) revert DeliveryAmountMismatch(amount, received);
+    }
 
-        // Try to create ZKP2P deposit owned by the user
+    function _settle(Layout storage l, bytes32 requestHash, CashOutParams memory params, uint256 amount) private {
         try this.createZkp2pDeposit(params, amount) {
             emit CashOutDeposited(params.depositor, requestHash, amount, params.paymentMethod);
         } catch (bytes memory reason) {
-            // Prevent requestHash collision — don't overwrite prior failed deposit
-            if (l.failedDepositor[requestHash] != address(0)) revert RequestHashAlreadyFailed();
-
-            // Hold USDC for recovery — don't let Bungee execution revert
             l.failedDepositor[requestHash] = params.depositor;
             l.failedAmount[requestHash] = amount;
             l.totalFailedAmount += amount;
@@ -268,7 +284,7 @@ contract CashOutRelay is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable
         }
     }
 
-    /// @notice Called via try/catch from executeData. External so try/catch works.
+    /// @notice Called via try/catch from _settle. External so try/catch works.
     /// @dev Not intended for direct calls — guarded by msg.sender == address(this).
     ///      Pins `intentAmountRange.min == max == amount` so the deposit can only
     ///      be filled in full. Prevents partial fills from leaving sub-min dust
@@ -322,78 +338,62 @@ contract CashOutRelay is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable
         });
 
         // Create deposit owned by the user — escrow pulls USDC from this contract
+        uint256 beforeBalance = token.balanceOf(address(this));
         IEscrowV2Minimal(l.escrow).depositTo(params.depositor, depositParams);
+        if (token.balanceOf(address(this)) != beforeBalance - amount) revert EscrowAmountMismatch();
+        token.forceApprove(l.escrow, 0);
     }
 
     /*══════════════════════════════════ CCTP ENTRY ══════════════════════════════════*/
 
-    /// @notice Complete a cashout initiated via CCTP. Owner-only to prevent front-running
-    ///         attacks where an attacker substitutes CashOutParams for a valid CCTP message.
-    ///         The CCTP message specifies mintRecipient but not the Venmo details, so the
-    ///         params must be supplied by a trusted caller.
-    /// @param cctpMessage  The CCTP message bytes from the source chain burn
-    /// @param attestation  Circle's attestation signature for the message
-    /// @param params       Cashout parameters (depositor, Venmo details, rate, etc.)
-    function completeCashOut(bytes calldata cctpMessage, bytes calldata attestation, CashOutParams calldata params)
-        external
-        nonReentrant
-        onlyOwner
-    {
-        if (params.depositor == address(0)) revert ZeroDepositor();
+    /// @notice Legacy CCTP calls omit the expected delivery amount.
+    function completeCashOut(bytes calldata, bytes calldata, CashOutParams calldata) external pure {
+        revert LegacyDeliveryDisabled();
+    }
 
+    /// @notice Receive and settle one CCTP message in the same transaction.
+    /// @dev The owner authenticates the message, amount and recipient together in this call.
+    ///      Use a source burn with this relay as destination caller to restrict message submission.
+    function completeFundedCashOut(
+        bytes calldata cctpMessage,
+        bytes calldata attestation,
+        uint256 amount,
+        CashOutParams calldata params
+    ) external nonReentrant onlyOwner {
+        if (amount == 0) revert ZeroAmount();
         Layout storage l = _layout();
-        uint256 balanceBefore = IERC20(l.usdc).balanceOf(address(this));
-
-        // Receive CCTP message — mints USDC to this contract
-        IMessageTransmitter(l.cctpMessageTransmitter).receiveMessage(cctpMessage, attestation);
-
-        uint256 balanceAfter = IERC20(l.usdc).balanceOf(address(this));
-        uint256 minted = balanceAfter - balanceBefore;
-        if (minted == 0) revert ZeroAmount();
-
-        // Create ZKP2P deposit with the minted USDC
         bytes32 requestHash = keccak256(cctpMessage);
-        try this.createZkp2pDeposit(params, minted) {
-            emit CashOutDeposited(params.depositor, requestHash, minted, params.paymentMethod);
-        } catch (bytes memory reason) {
-            if (l.failedDepositor[requestHash] != address(0)) revert RequestHashAlreadyFailed();
-            l.failedDepositor[requestHash] = params.depositor;
-            l.failedAmount[requestHash] = minted;
-            l.totalFailedAmount += minted;
-            emit CashOutFailed(params.depositor, requestHash, minted, reason);
+        _claimDelivery(l, requestHash, params.depositor);
+        IERC20 token = IERC20(l.usdc);
+        uint256 beforeBalance = token.balanceOf(address(this));
+        if (!IMessageTransmitter(l.cctpMessageTransmitter).receiveMessage(cctpMessage, attestation)) {
+            revert CctpReceiveFailed();
         }
+        _requireDeliveryAmount(token, beforeBalance, amount);
+        _settle(l, requestHash, params, amount);
     }
 
     /*══════════════════════════════════ MANUAL TRIGGER ══════════════════════════════════*/
 
-    /// @notice Create a ZKP2P deposit using USDC already in the relay.
-    ///         Used when bridge delivers USDC without calling executeData
-    ///         (e.g., Bungee depositRoute, direct transfer, or CCTP mint).
-    ///         Owner-only to prevent unauthorized deposit creation.
-    /// @dev M-16: requestHash is derived from a monotonic per-contract nonce rather than
-    ///      `block.timestamp` — two same-block owner calls now get distinct hashes and the
-    ///      weak, collidable `keccak256(depositor, block.timestamp)` preimage is retired.
-    function createDepositFromBalance(CashOutParams calldata params) external nonReentrant onlyOwner {
-        if (params.depositor == address(0)) revert ZeroDepositor();
+    /// @notice Legacy transfers into the pooled relay balance cannot establish a user's credit.
+    function createDepositFromBalance(CashOutParams calldata) external pure {
+        revert LegacyDeliveryDisabled();
+    }
 
+    /// @notice Fund and settle a manual deposit using the caller's own USDC balance and approval.
+    /// @dev The payer authorizes the amount and all recipient parameters in the same call.
+    function createFundedDeposit(uint256 amount, CashOutParams calldata params)
+        external
+        nonReentrant
+        returns (bytes32 requestHash)
+    {
+        if (amount == 0) revert ZeroAmount();
         Layout storage l = _layout();
-        uint256 available = IERC20(l.usdc).balanceOf(address(this)) - l.totalFailedAmount;
-        if (available == 0) revert ZeroAmount();
-
-        // M-16: monotonic nonce → collision-free requestHash, bound to this contract.
-        uint256 nonce = l.depositNonce;
-        l.depositNonce = nonce + 1;
-        bytes32 requestHash = keccak256(abi.encode(address(this), params.depositor, nonce));
-
-        try this.createZkp2pDeposit(params, available) {
-            emit CashOutDeposited(params.depositor, requestHash, available, params.paymentMethod);
-        } catch (bytes memory reason) {
-            if (l.failedDepositor[requestHash] != address(0)) revert RequestHashAlreadyFailed();
-            l.failedDepositor[requestHash] = params.depositor;
-            l.failedAmount[requestHash] = available;
-            l.totalFailedAmount += available;
-            emit CashOutFailed(params.depositor, requestHash, available, reason);
-        }
+        uint256 nonce = l.depositNonce++;
+        requestHash = keccak256(abi.encode(address(this), params.depositor, nonce));
+        _claimDelivery(l, requestHash, params.depositor);
+        _pullDelivery(l, amount);
+        _settle(l, requestHash, params, amount);
     }
 
     /*══════════════════════════════════ RECOVERY ══════════════════════════════════*/
@@ -407,6 +407,7 @@ contract CashOutRelay is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable
         if (depositor == address(0) || amount == 0) revert NoPendingRecovery();
         if (msg.sender != depositor) revert NotOwner();
 
+        l.processedDelivery[requestHash] = true;
         delete l.failedDepositor[requestHash];
         delete l.failedAmount[requestHash];
         l.totalFailedAmount -= amount;
@@ -450,6 +451,8 @@ contract CashOutRelay is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable
         uint256 oldTotalFailed = StorageSlot.getUint256Slot(bytes32(uint256(6))).value;
 
         if (oldOwner == address(0)) revert ZeroAddress();
+        if (msg.sender != oldOwner) revert NotOwner();
+        if (_layout().usdc != address(0)) revert InvalidDelivery();
         // Refuse to migrate if any recovery funds are outstanding — the mapping base-slot rehome
         // would orphan them (see MIGRATION MAP note). The live proxy has none (verified).
         if (oldTotalFailed != 0) revert WouldDrainRecoveryFunds();
@@ -465,21 +468,113 @@ contract CashOutRelay is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable
         l.usdc = oldUsdc;
         l.cctpMessageTransmitter = oldCctp;
         l.totalFailedAmount = oldTotalFailed; // == 0 by the guard above
+        _quarantineSurplus(l);
         // l.bungeeExecutor and l.depositNonce intentionally start at their zero defaults;
-        // the owner must call setBungeeExecutor post-upgrade to enable executeData.
+        // fundedBridgeExecutor requires explicit configuration after upgrade.
 
         // Zero the stale hand-rolled owner slot (slot 2) so the old getter can't report a
         // ghost owner if anything still reads it before the ABI getter takes over.
         StorageSlot.getAddressSlot(bytes32(uint256(2))).value = address(0);
     }
 
-    /// @notice Set the trusted Bungee executor permitted to call executeData (audit H-01).
+    /// @notice Update the legacy Bungee executor configuration.
     /// @param _bungeeExecutor The Bungee destination executor/inbox address. Non-zero.
     function setBungeeExecutor(address _bungeeExecutor) external onlyOwner {
         if (_bungeeExecutor == address(0)) revert ZeroAddress();
         Layout storage l = _layout();
         emit BungeeExecutorSet(l.bungeeExecutor, _bungeeExecutor);
         l.bungeeExecutor = _bungeeExecutor;
+    }
+
+    /// @notice Update the CCTP transmitter after reviewing outstanding messages for the route.
+    function setCctpMessageTransmitter(address expectedCurrent, address transmitter) external onlyOwner {
+        Layout storage l = _layout();
+        if (l.cctpMessageTransmitter != expectedCurrent || transmitter.code.length == 0) revert InvalidDelivery();
+        l.cctpMessageTransmitter = transmitter;
+        emit CctpMessageTransmitterSet(expectedCurrent, transmitter);
+    }
+
+    function fundedBridgeExecutor() external view returns (address) {
+        return _layout().fundedBridgeExecutor;
+    }
+
+    /// @notice Configure the verified delivery adapter. Set to zero to disable bridge settlement.
+    function setFundedBridgeExecutor(address executor) external onlyOwner {
+        _setFundedBridgeExecutor(executor);
+    }
+
+    function activateFundedBridgeExecutor(address executor, uint256 expectedRecoveries) external onlyOwner {
+        _checkRecoveries(expectedRecoveries);
+        if (executor.code.length == 0) revert InvalidDelivery();
+        _setFundedBridgeExecutor(executor);
+    }
+
+    function _setFundedBridgeExecutor(address executor) private {
+        Layout storage l = _layout();
+        if (l.fundedBridgeExecutor == address(0) && executor != address(0)) _quarantineSurplus(l);
+        emit FundedBridgeExecutorSet(l.fundedBridgeExecutor, executor);
+        l.fundedBridgeExecutor = executor;
+    }
+
+    /// @notice Seed terminal legacy request IDs from the reconciled delivery history.
+    function markLegacyDeliveriesProcessed(bytes32[] calldata requestHashes) external onlyOwner {
+        Layout storage l = _layout();
+        if (l.fundedBridgeExecutor != address(0)) revert InvalidDelivery();
+        for (uint256 i; i < requestHashes.length; ++i) {
+            if (requestHashes[i] == bytes32(0)) revert InvalidDelivery();
+            l.processedDelivery[requestHashes[i]] = true;
+        }
+    }
+
+    function isDeliveryProcessed(bytes32 requestHash) external view returns (bool) {
+        return _layout().processedDelivery[requestHash];
+    }
+
+    /// @notice Reconcile a namespaced upgrade. Existing recoveries and unattributed balances stay in the relay.
+    function checkUpgradeState(uint256 expectedRecoveries) external onlyOwner {
+        _checkRecoveries(expectedRecoveries);
+        _quarantineSurplus(_layout());
+    }
+
+    function _checkRecoveries(uint256 expectedRecoveries) private view {
+        Layout storage l = _layout();
+        if (l.fundedBridgeExecutor != address(0) || l.totalFailedAmount != expectedRecoveries) {
+            revert InvalidDelivery();
+        }
+    }
+
+    function _quarantineSurplus(Layout storage l) private {
+        uint256 balance = IERC20(l.usdc).balanceOf(address(this));
+        if (balance < l.totalFailedAmount + l.quarantinedUsdc) revert WouldDrainRecoveryFunds();
+        uint256 surplus = balance - l.totalFailedAmount;
+        if (surplus > l.quarantinedUsdc) {
+            emit MigrationSurplusQuarantined(surplus - l.quarantinedUsdc, surplus);
+            l.quarantinedUsdc = surplus;
+        }
+    }
+
+    /// @notice USDC awaiting identification from bridge records or transfer receipts.
+    function quarantinedUsdc() external view returns (uint256) {
+        return _layout().quarantinedUsdc;
+    }
+
+    /// @notice Return an identified migration transfer to its reviewed recipient, once per transfer ID.
+    /// @dev Use the original bridge request hash for a bridge order, or a unique receipt ID for a direct transfer.
+    function resolveQuarantinedUsdc(bytes32 transferId, address recipient, uint256 amount)
+        external
+        nonReentrant
+        onlyOwner
+    {
+        Layout storage l = _layout();
+        if (transferId == bytes32(0) || recipient == address(this) || amount == 0 || amount > l.quarantinedUsdc) {
+            revert InvalidDelivery();
+        }
+        _claimDelivery(l, transferId, recipient);
+        l.quarantinedUsdc -= amount;
+        IERC20 token = IERC20(l.usdc);
+        token.safeTransfer(recipient, amount);
+        if (token.balanceOf(address(this)) < l.totalFailedAmount + l.quarantinedUsdc) revert WouldDrainRecoveryFunds();
+        emit MigrationSurplusResolved(transferId, recipient, amount);
     }
 
     function _authorizeUpgrade(address) internal override onlyOwner {}
@@ -492,7 +587,9 @@ contract CashOutRelay is Initializable, UUPSUpgradeable, Ownable2StepUpgradeable
         // Protect user recovery funds: owner cannot withdraw USDC below totalFailedAmount
         if (token == l.usdc) {
             uint256 balance = IERC20(l.usdc).balanceOf(address(this));
-            if (balance < amount || balance - amount < l.totalFailedAmount) revert WouldDrainRecoveryFunds();
+            if (balance < amount || balance - amount < l.totalFailedAmount + l.quarantinedUsdc) {
+                revert WouldDrainRecoveryFunds();
+            }
         }
 
         IERC20(token).safeTransfer(to, amount);

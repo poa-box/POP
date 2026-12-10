@@ -12,8 +12,7 @@ import {
 } from "lib/openzeppelin-contracts-upgradeable/contracts/utils/ReentrancyGuardUpgradeable.sol";
 import {IERC165} from "lib/openzeppelin-contracts/contracts/utils/introspection/IERC165.sol";
 import {PaymasterHubErrors} from "./libs/PaymasterHubErrors.sol";
-import {PaymasterGraceLib} from "./libs/PaymasterGraceLib.sol";
-import {PaymasterPostOpLib} from "./libs/PaymasterPostOpLib.sol";
+import {PaymasterLiquidityLib} from "./libs/PaymasterLiquidityLib.sol";
 import {PaymasterCalldataLib} from "./libs/PaymasterCalldataLib.sol";
 import {PaymasterAdminLib} from "./libs/PaymasterAdminLib.sol";
 import {PaymasterFinanceLib} from "./libs/PaymasterFinanceLib.sol";
@@ -46,6 +45,8 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
     uint8 private constant SPONSORSHIP_NONE = 0;
     uint8 private constant SPONSORSHIP_ONBOARDING = 1;
     uint8 private constant SPONSORSHIP_ORG_DEPLOY = 2;
+
+    uint256 private constant ENTRY_POINT_POST_OP_OVERHEAD_GAS = 10_000;
 
     uint32 private constant RULE_ID_GENERIC = 0x00000000;
 
@@ -227,6 +228,7 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
         main.entryPoint = _entryPoint;
         main.hats = _hats;
         main.poaManager = _poaManager;
+        PaymasterLiquidityLib.initialize(_entryPoint, 0, 0);
 
         // Initialize solidarity fund with 1% fee, distribution paused (collection-only mode)
         SolidarityFund storage solidarity = _getSolidarityStorage();
@@ -340,6 +342,7 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
     }
 
     function _registerOrg(bytes32 orgId, uint256 adminHatId, uint256 operatorHatId) internal {
+        PaymasterLiquidityLib.activeLedger();
         if (orgId == bytes32(0)) revert PaymasterHubErrors.InvalidOrgId();
         if (adminHatId == 0) revert PaymasterHubErrors.ZeroAddress();
 
@@ -354,6 +357,7 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
             bannedFromSolidarity: false
         });
 
+        PaymasterLiquidityLib.ledger().includedOrg[orgId] = true;
         emit PaymasterHubErrors.OrgRegistered(orgId, adminHatId, operatorHatId);
     }
 
@@ -398,17 +402,11 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
 
     // ============ Solidarity Fund Functions ============
 
-    // NOTE (M-05): the solidarity access check + per-org reservation moved to
-    // PaymasterFinanceLib.checkSolidarityAccessAndReserve (delegatecall) to keep the hub under
-    // the EIP-170 size limit and to add validation-time reservation of solidarityUsedThisPeriod.
-
     /**
      * @notice Deposit funds for a specific org (permissionless)
      * @dev Anyone can deposit to any org to support them
      *
-     * Deposit-to-Reset Model:
-     * - When org crosses minimum threshold (was below, now above), resets solidarity allowance
-     * - This creates natural monthly/periodic commitment without epoch tracking
+     * Solidarity usage resets on elapsed 90-day periods. Deposits do not restart a period.
      *
      * @param orgId The organization to deposit for
      */
@@ -427,59 +425,7 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
      * @param amount Amount of ETH to deposit (must equal msg.value available)
      */
     function _depositForOrg(bytes32 orgId, uint256 amount) internal {
-        mapping(bytes32 => OrgFinancials) storage financials = _getFinancialsStorage();
-        GracePeriodConfig storage grace = _getGracePeriodStorage();
-
-        OrgFinancials storage org = financials[orgId];
-
-        // Check if period should reset (dual trigger)
-        bool shouldResetPeriod = false;
-
-        // Trigger 1: Time-based (90 days elapsed)
-        if (org.periodStart > 0 && block.timestamp >= org.periodStart + 90 days) {
-            shouldResetPeriod = true;
-        }
-
-        // Trigger 2: Crossing minimum threshold (based on available balance, not lifetime deposits,
-        // to stay consistent with PaymasterFinanceLib.checkSolidarityAccessAndReserve and its
-        // _applyFinancials postOp split — both key the solidarity tier off deposited - spent)
-        // KNOWN LIMITATION (audit WS-C follow-up): withdrawOrgDeposit (M-04) lets an org admin
-        // drop available below minDepositRequired and re-deposit across it to zero
-        // solidarityUsedThisPeriod without burning real spend, cheapening the per-period
-        // solidarity throttle (bannedFromSolidarity remains the backstop). A proper fix
-        // (time-gate this reset or suppress it after a same-period withdrawal) needs a Layout
-        // append + accounting change and is tracked separately, not folded into this pass.
-        uint256 availableBefore = org.deposited > org.spent ? org.deposited - org.spent : 0;
-        uint256 availableAfter = availableBefore + amount;
-        bool wasBelowMinimum = availableBefore < grace.minDepositRequired;
-        bool willBeAboveMinimum = availableAfter >= grace.minDepositRequired;
-        if (wasBelowMinimum && willBeAboveMinimum) {
-            shouldResetPeriod = true;
-        }
-
-        // Track if this is first deposit (for numActiveOrgs counter and period init)
-        bool wasUnfunded = org.deposited == 0;
-
-        // Safe cast check
-        if (amount > type(uint128).max) revert PaymasterHubErrors.Overflow();
-
-        // Update org financials
-        org.deposited += uint128(amount);
-
-        // Reset period when triggered
-        if (shouldResetPeriod) {
-            org.solidarityUsedThisPeriod = 0;
-            org.periodStart = uint32(block.timestamp);
-        } else if (wasUnfunded) {
-            // Initialize period start on first deposit
-            org.periodStart = uint32(block.timestamp);
-        }
-
-        // Update active org count if this is first deposit
-        if (wasUnfunded && amount > 0) {
-            SolidarityFund storage solidarity = _getSolidarityStorage();
-            solidarity.numActiveOrgs++;
-        }
+        PaymasterFinanceLib.depositForOrg(orgId, amount);
 
         // Deposit to EntryPoint
         IEntryPoint(_getMainStorage().entryPoint).depositTo{value: amount}(address(this));
@@ -496,6 +442,7 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
         if (msg.value > type(uint128).max) revert PaymasterHubErrors.Overflow();
 
         SolidarityFund storage solidarity = _getSolidarityStorage();
+        PaymasterLiquidityLib.activeLedger();
         solidarity.balance += uint128(msg.value);
 
         // Deposit to EntryPoint
@@ -510,30 +457,38 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
      * @notice Validates a UserOperation for sponsorship
      * @dev Called by EntryPoint during simulation and execution
      * @param userOp The user operation to validate
-     * @param userOpHash Hash of the user operation
      * @param maxCost Maximum cost that will be reimbursed
      * @return context Encoded context for postOp
      * @return validationData Packed validation data (sigFailed, validUntil, validAfter)
      */
-    function validatePaymasterUserOp(PackedUserOperation calldata userOp, bytes32 userOpHash, uint256 maxCost)
+    function validatePaymasterUserOp(PackedUserOperation calldata userOp, bytes32, uint256 maxCost)
         external
         override
         onlyEntryPoint
         returns (bytes memory context, uint256 validationData)
     {
+        // EntryPoint precharges its deposit before validation. Matching that debit
+        // preserves backing without an EntryPoint call during ERC-7562 validation.
+        PaymasterLiquidityLib.activeLedger();
+
         // Decode and validate paymasterAndData
         (uint8 version, bytes32 orgId, uint8 subjectType, bytes32 subjectId, uint32 ruleId) =
             _decodePaymasterData(userOp.paymasterAndData);
 
         if (version != PAYMASTER_DATA_VERSION) revert PaymasterHubErrors.InvalidVersion();
+        uint256 callbackGas = uint128(bytes16(userOp.paymasterAndData[36:52]));
+        if (callbackGas < PaymasterLiquidityLib.MIN_POST_OP_GAS) revert PaymasterHubErrors.PostOpGasTooLow();
+        if (callbackGas > PaymasterLiquidityLib.MAX_POST_OP_GAS) revert PaymasterHubErrors.PostOpGasTooHigh();
 
         bytes32 subjectKey;
         uint32 currentEpochStart;
-        bytes32 contextOrgId = orgId;
         uint256 reservedOrgBalance;
         uint256 reservedSolidarity;
 
+        bool feeExempt;
+        uint16 feeBps;
         uint8 sponsorshipType = SPONSORSHIP_NONE;
+        if (maxCost > type(uint128).max) revert PaymasterHubErrors.Overflow();
 
         // Handle solidarity-funded sponsorship paths (no org required)
         if (subjectType == SUBJECT_TYPE_POA_ONBOARDING) {
@@ -546,7 +501,6 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
             // Validate POA onboarding eligibility (external delegatecall lib — EIP-170 headroom)
             subjectKey = PaymasterSponsorshipLib.validateOnboardingEligibility(userOp, maxCost);
             currentEpochStart = uint32(block.timestamp);
-            contextOrgId = bytes32(0);
 
             // For onboarding, we don't validate org rules/caps/budgets
             // The onboarding config has its own limits
@@ -560,7 +514,6 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
             // Validate free org deployment eligibility (external delegatecall lib — EIP-170 headroom)
             subjectKey = PaymasterSponsorshipLib.validateOrgDeployEligibility(userOp, maxCost);
             currentEpochStart = uint32(block.timestamp);
-            contextOrgId = bytes32(0);
         } else {
             // Validate org is registered and not paused
             OrgConfig storage org = _getOrgsStorage()[orgId];
@@ -592,31 +545,24 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
             // Check per-subject budget (existing functionality)
             currentEpochStart = _checkBudget(orgId, subjectKey, maxCost);
 
-            // Check solidarity fund access AND reserve the solidarity this op would draw (M-05),
-            // BEFORE reserving org balance. The reservation reads depositAvailable for tier
-            // calculation and minDepositRequired checks — the org-balance reservation would
-            // deflate depositAvailable, so it must run after. Reserving into the per-org
-            // solidarityUsedThisPeriod makes a second same-org op in the bundle see the updated
-            // counter and be bounded by the grace/tier allowance.
-            reservedSolidarity = PaymasterFinanceLib.checkSolidarityAccessAndReserve(orgId, maxCost);
-
-            // Reserve maxCost from org deposits (after solidarity check)
-            reservedOrgBalance = _checkOrgBalance(orgId, maxCost);
+            (reservedOrgBalance, reservedSolidarity, feeExempt, feeBps) =
+                PaymasterFinanceLib.prechargeOrg(orgId, maxCost);
         }
 
-        // Prepare context for postOp
-        // maxCost = budget reservation (always reserved), reservedOrgBalance = org deposit reservation (0 during grace),
-        // reservedSolidarity = per-org solidarity reservation (M-05, unreserved in postOp).
-        // sender is needed for org deploy path to increment per-account counter in postOp
+        uint256 executionGas = uint256(uint128(uint256(userOp.accountGasLimits))) + callbackGas;
         context = abi.encode(
             sponsorshipType,
-            contextOrgId,
+            orgId,
             subjectKey,
             currentEpochStart,
             maxCost,
             reservedOrgBalance,
             userOp.sender,
-            reservedSolidarity
+            reservedSolidarity,
+            feeExempt,
+            feeBps,
+            callbackGas + ENTRY_POINT_POST_OP_OVERHEAD_GAS + executionGas / 10,
+            PaymasterLiquidityLib.ledger().budgetRevision[orgId][subjectKey]
         );
 
         // Return 0 for no signature failure and no time restrictions
@@ -624,152 +570,50 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
     }
 
     /**
-     * @notice Check if org has sufficient balance to cover operation and reserve maxCost
-     * @dev Prevents org from spending more than deposited + solidarity allocation.
-     *      Reserves maxCost by incrementing org.spent (unreserved in postOp).
-     *      This ensures bundle safety: multiple UserOps for the same org in one bundle
-     *      cannot bypass the balance check because each validation sees the reserved amounts.
-     * @param orgId The organization identifier
-     * @param maxCost Maximum cost of the operation
-     */
-    function _checkOrgBalance(bytes32 orgId, uint256 maxCost) internal returns (uint256 reserved) {
-        mapping(bytes32 => OrgFinancials) storage financials = _getFinancialsStorage();
-        OrgFinancials storage org = financials[orgId];
-
-        uint256 depositAvailable =
-            uint256(org.deposited) > uint256(org.spent) ? uint256(org.deposited) - uint256(org.spent) : 0;
-
-        SolidarityFund storage solidarity = _getSolidarityStorage();
-
-        if (solidarity.distributionPaused) {
-            // When distribution is paused, org must cover 100% from deposits
-            if (depositAvailable < maxCost) {
-                revert PaymasterHubErrors.InsufficientOrgBalance();
-            }
-            org.spent += uint128(maxCost); // Reserve for bundle safety
-            return maxCost;
-        }
-
-        // Deposits are fully exhausted — check if grace period allows solidarity-only coverage
-        if (depositAvailable == 0) {
-            OrgConfig storage config = _getOrgsStorage()[orgId];
-            GracePeriodConfig storage grace = _getGracePeriodStorage();
-            if (PaymasterGraceLib.isInGracePeriod(config.registeredAt, grace.initialGraceDays)) {
-                return 0; // Grace period with zero deposits: no reservation needed
-            }
-            revert PaymasterHubErrors.InsufficientOrgBalance();
-        }
-
-        // Deposits cover fully or partially — solidarity covers the rest
-        // Reserve maxCost from org deposits (unreserved in postOp)
-        org.spent += uint128(maxCost);
-        return maxCost;
-    }
-
-    /**
      * @notice Post-operation hook called after UserOperation execution
-     * @dev Updates budget usage, collects solidarity fee, and processes bounties
+     * @dev Rebates unused prefund and collects a fee backed by org deposit room
      * @param mode Execution mode (success/revert/postOpRevert)
      * @param context Context from validatePaymasterUserOp
-     * @param actualGasCost Actual gas cost to be reimbursed
+     * @param actualGasCost Gas cost so far, before the callback and final EntryPoint penalty
+     * @param actualUserOpFeePerGas Effective per-operation gas price
      */
     function postOp(
         IPaymaster.PostOpMode mode,
         bytes calldata context,
         uint256 actualGasCost,
-        uint256 /* actualUserOpFeePerGas */
-    )
-        external
-        override
-        onlyEntryPoint
-        nonReentrant
-    {
+        uint256 actualUserOpFeePerGas
+    ) external override onlyEntryPoint {
+        // v0.7 skips this mode entirely. Keep the validation debit even on EntryPoints that call it.
+        if (mode == IPaymaster.PostOpMode.postOpReverted) return;
+
         (
             uint8 sponsorshipType,
             bytes32 orgId,
             bytes32 subjectKey,
             uint32 epochStart,
-            uint256 reservedBudget,
-            uint256 reservedOrgBalance,
+            uint256 prefund,
+            uint256 fromOrg,
             address sender,
-            uint256 reservedSolidarity
-        ) = abi.decode(context, (uint8, bytes32, bytes32, uint32, uint256, uint256, address, uint256));
+            uint256 fromFund,
+            bool feeExempt,
+            uint16 feeBps,
+            uint256 overheadGas,
+            uint256 budgetRevision
+        ) = abi.decode(
+            context,
+            (uint8, bytes32, bytes32, uint32, uint256, uint256, address, uint256, bool, uint16, uint256, uint256)
+        );
 
-        // Solidarity-funded sponsorship paths
+        uint256 cost = PaymasterFinanceLib.billableCost(prefund, actualGasCost, actualUserOpFeePerGas, overheadGas);
+        bool succeeded = mode == IPaymaster.PostOpMode.opSucceeded;
         if (sponsorshipType == SPONSORSHIP_ONBOARDING) {
-            if (mode == IPaymaster.PostOpMode.postOpReverted) {
-                _sponsorshipPostOpFallback(sponsorshipType, sender, actualGasCost);
-                return;
-            }
-            PaymasterSponsorshipLib.updateOnboardingUsage(actualGasCost, mode == IPaymaster.PostOpMode.opSucceeded);
+            PaymasterSponsorshipLib.updateOnboardingUsage(cost, prefund - cost, succeeded);
         } else if (sponsorshipType == SPONSORSHIP_ORG_DEPLOY) {
-            if (mode == IPaymaster.PostOpMode.postOpReverted) {
-                _sponsorshipPostOpFallback(sponsorshipType, sender, actualGasCost);
-                return;
-            }
-            PaymasterSponsorshipLib.updateOrgDeployUsage(
-                sender, actualGasCost, mode == IPaymaster.PostOpMode.opSucceeded
-            );
+            PaymasterSponsorshipLib.updateOrgDeployUsage(sender, cost, prefund - cost, succeeded);
         } else {
-            // If the first postOp call reverted, EntryPoint calls again with postOpReverted.
-            // Use a fallback that cannot revert: charge from deposits first, absorb the rest
-            // from solidarity. Unreserves the budget/deposit/solidarity reservations (M-05).
-            if (mode == IPaymaster.PostOpMode.postOpReverted) {
-                PaymasterFinanceLib.postOpFallback(
-                    orgId, subjectKey, epochStart, actualGasCost, reservedBudget, reservedOrgBalance, reservedSolidarity
-                );
-                return;
-            }
-
-            // Regular org operation (also covers SUBJECT_TYPE_CLAIM 0x05, which shares this
-            // org-billed path): adjust budget, unreserve deposit + solidarity, apply the actual
-            // funding split and collect the solidarity fee. This single call subsumes the budget
-            // adjust (_updateUsage) AND the org-financials split (updateOrgFinancials) AND the M-05
-            // solidarity unreservation — so those must NOT also run here or spend double-counts.
-            PaymasterFinanceLib.updateUsageAndFinancials(
-                orgId, subjectKey, epochStart, actualGasCost, reservedBudget, reservedOrgBalance, reservedSolidarity
+            PaymasterFinanceLib.settleOrg(
+                orgId, subjectKey, epochStart, cost, fromOrg, fromFund, feeExempt, feeBps, budgetRevision
             );
-        }
-    }
-
-    // NOTE (M-05/L-28/L-30/L-32): the regular-org postOp fallback moved to
-    // PaymasterFinanceLib.postOpFallback (delegatecall) — see the postOp dispatch above.
-
-    /**
-     * @notice Fallback accounting for solidarity-funded sponsorship when postOp reverts
-     * @dev Called with PostOpMode.postOpReverted for onboarding and org deploy paths.
-     *      MUST NOT revert — if this reverts, the paymaster is charged by EntryPoint
-     *      with zero accounting update, creating permanent balance drift.
-     *
-     *      Unlike the regular org fallback, there are no org deposits to charge.
-     *      Deducts min(solidarity.balance, actualGasCost) and refunds optimistic counters.
-     *
-     * @param sponsorshipType SPONSORSHIP_ONBOARDING or SPONSORSHIP_ORG_DEPLOY
-     * @param sender The account address (needed for org deploy per-account counter)
-     * @param actualGasCost Actual gas cost charged by EntryPoint
-     */
-    function _sponsorshipPostOpFallback(uint8 sponsorshipType, address sender, uint256 actualGasCost) private {
-        // Deduct from solidarity (clamped to available balance — never revert)
-        SolidarityFund storage solidarity = _getSolidarityStorage();
-        (solidarity.balance,) = PaymasterPostOpLib.clampedDeduction(solidarity.balance, actualGasCost);
-
-        // Refund optimistic counters. The first postOp's refunds were rolled back by EntryPoint,
-        // so counters are still at their validation-incremented values.
-        if (sponsorshipType == SPONSORSHIP_ONBOARDING) {
-            OnboardingConfig storage onboarding = _getOnboardingStorage();
-            if (onboarding.attemptsToday > 0) {
-                onboarding.attemptsToday--;
-            }
-        } else {
-            // SPONSORSHIP_ORG_DEPLOY
-            mapping(address => uint8) storage counts = _getOrgDeployCountsStorage();
-            if (counts[sender] > 0) {
-                counts[sender]--;
-            }
-            OrgDeployConfig storage deployConfig = _getOrgDeployStorage();
-            if (deployConfig.attemptsToday > 0) {
-                deployConfig.attemptsToday--;
-            }
         }
     }
 
@@ -897,6 +741,7 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
 
         // If changing epoch length, reset usage
         if (budget.epochLen != epochLen && budget.epochLen != 0) {
+            PaymasterLiquidityLib.ledger().budgetRevision[orgId][subjectKey]++;
             budget.usedInEpoch = 0;
         }
 
@@ -919,6 +764,7 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
         Budget storage budget = budgets[subjectKey];
 
         budget.epochStart = epochStart;
+        PaymasterLiquidityLib.ledger().budgetRevision[orgId][subjectKey]++;
         budget.usedInEpoch = 0; // Reset usage when manually setting epoch
 
         emit PaymasterHubErrors.BudgetSet(orgId, subjectKey, budget.capPerEpoch, budget.epochLen, epochStart);
@@ -1002,6 +848,37 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
      */
     function withdrawSolidarity(address payable to, uint256 amount) external nonReentrant {
         PaymasterAdminLib.withdrawSolidarity(to, amount);
+    }
+
+    /// @notice Activate a legacy proxy against a reviewed, complete registration inventory.
+    function initializeLiquidity(bytes32[] calldata orgIds, bytes32 reconciliation) external {
+        PaymasterAdminLib.initializeLiquidity(orgIds, reconciliation);
+    }
+
+    /// @notice Include a registered legacy organization missed by the original event inventory.
+    /// All its financial operations first require its existing claim to be fully backed.
+    function reconcileLegacyOrg(bytes32 orgId) external {
+        PaymasterAdminLib.reconcileLegacyOrg(orgId);
+    }
+
+    /// @notice Predict the org funding decision against the current ledger.
+    function previewOrgFunding(bytes32 orgId, uint256 maxCost) external view returns (bytes4) {
+        return PaymasterFinanceLib.previewOrgFunding(orgId, maxCost);
+    }
+
+    /// @notice Aggregate claims and current free EntryPoint deposit.
+    function getLiquidity()
+        external
+        view
+        returns (bool initialized, uint256 orgClaims, uint256 fundClaims, uint256 deposit)
+    {
+        PaymasterLiquidityLib.Ledger storage state = PaymasterLiquidityLib.ledger();
+        return (
+            state.initialized,
+            state.orgClaims,
+            _getSolidarityStorage().balance,
+            IEntryPoint(_getMainStorage().entryPoint).balanceOf(address(this))
+        );
     }
 
     /**
@@ -1474,6 +1351,11 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
         return _getMainStorage().poaManager;
     }
 
+    /// @notice Contract authorized to register organizations alongside the PoaManager.
+    function orgRegistrar() external view returns (address) {
+        return _getMainStorage().orgRegistrar;
+    }
+
     // ============ Upgrade Authorization ============
 
     /**
@@ -1584,25 +1466,14 @@ contract PaymasterHub is IPaymaster, Initializable, UUPSUpgradeable, ReentrancyG
         }
 
         // Check budget capacity (safe conversion as maxCost is bounded by EntryPoint)
-        if (budget.usedInEpoch + uint128(maxCost) > budget.capPerEpoch) {
+        if (uint256(budget.usedInEpoch) + maxCost > budget.capPerEpoch) {
             revert PaymasterHubErrors.BudgetExceeded();
         }
 
         // Reserve maxCost for bundle safety — ensures a second UserOp for the same
-        // subject in the same bundle sees the updated usedInEpoch. Adjusted to actual
-        // cost in PaymasterFinanceLib.updateUsageAndFinancials during postOp.
+        // subject in the same bundle sees the updated usedInEpoch. Eligible rebates are applied in PaymasterFinanceLib.settleOrg.
         budget.usedInEpoch += uint128(maxCost);
 
         currentEpochStart = budget.epochStart;
     }
-
-    // NOTE (M-05 / zk-email merge): all three postOp accounting helpers moved into delegatecall
-    // libraries for EIP-170 headroom, and the merged postOp dispatches to them directly:
-    //   - regular org op (and SUBJECT_TYPE_CLAIM 0x05) -> PaymasterFinanceLib.updateUsageAndFinancials
-    //     (per-subject budget adjust + org financial split + M-05 solidarity unreservation)
-    //   - POA onboarding  -> PaymasterSponsorshipLib.updateOnboardingUsage
-    //   - free org deploy -> PaymasterSponsorshipLib.updateOrgDeployUsage
-    // The former hub-local _updateUsage / _updateOnboardingUsage / _updateOrgDeployUsage now live in
-    // those libraries; keeping hub copies would be dead code (and re-adding a second accounting call
-    // on any path would double-count spend).
 }

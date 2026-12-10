@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import "forge-std/Script.sol";
 import "forge-std/console.sol";
 import {OrgDeployer} from "../../src/OrgDeployer.sol";
+import {ReviewedRelease} from "../helpers/ReviewedRelease.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 import {PoaManager} from "../../src/PoaManager.sol";
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
@@ -50,7 +51,7 @@ import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.
 address constant DD = 0x4aC8B5ebEb9D8C3dE3180ddF381D552d59e8835a;
 address constant HUB = 0xB72840B343654eAfb2CFf7acC4Fc6b59E6c3CC71;
 address constant GNOSIS_POA_MANAGER = 0x794fD39e75140ee1545B1B022E5486B7c863789b;
-uint256 constant HYPERLANE_FEE = 0.005 ether;
+
 // Hudson — owner of PoaManagerHub + DeterministicDeployer (pranked in the sim).
 address constant HUDSON_ADMIN = 0xA6F4D9f44Dd980b7168D829d5f74c2b00a46b2c9;
 string constant VERSION = "v18";
@@ -93,7 +94,7 @@ contract Step2_UpgradeFromArbitrum is Script {
         DeterministicDeployer dd = DeterministicDeployer(DD);
 
         console.log("\n=== Step 2: Upgrade OrgDeployer to v18 from Arbitrum ===");
-        require(hub.owner() == deployer, "Deployer must own Hub");
+        // The checked release executes through the owning timelock after handoff.
         require(!hub.paused(), "Hub is paused");
 
         bytes32 salt = dd.computeSalt("OrgDeployer", VERSION);
@@ -110,7 +111,7 @@ contract Step2_UpgradeFromArbitrum is Script {
             console.log("Already deployed on Arbitrum");
         }
 
-        hub.upgradeBeaconCrossChain{value: HYPERLANE_FEE}("OrgDeployer", impl, VERSION);
+        ReviewedRelease.upgrade(hub, "OrgDeployer", impl, VERSION);
         console.log("Beacon upgrade dispatched (Arbitrum local + Gnosis cross-chain)");
 
         vm.stopBroadcast();
@@ -181,7 +182,7 @@ contract SimulateOrgDeployerUnclaimRuleUpgrade is Script {
             console.log("v18 deployed at:", deployed);
         }
 
-        hub.upgradeBeaconCrossChain{value: HYPERLANE_FEE}("OrgDeployer", predicted, VERSION);
+        ReviewedRelease.upgrade(hub, "OrgDeployer", predicted, VERSION);
 
         vm.stopPrank();
 

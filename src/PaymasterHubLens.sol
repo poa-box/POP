@@ -7,6 +7,8 @@ import {PackedUserOperation, UserOpLib} from "./interfaces/PackedUserOperation.s
 import {IHats} from "lib/hats-protocol/src/Interfaces/IHats.sol";
 import {IERC165} from "lib/openzeppelin-contracts/contracts/utils/introspection/IERC165.sol";
 import {PaymasterHubErrors} from "./libs/PaymasterHubErrors.sol";
+import {PaymasterFinanceLib} from "./libs/PaymasterFinanceLib.sol";
+import {PaymasterLiquidityLib} from "./libs/PaymasterLiquidityLib.sol";
 import {PaymasterGraceLib} from "./libs/PaymasterGraceLib.sol";
 import {PaymasterCalldataLib} from "./libs/PaymasterCalldataLib.sol";
 
@@ -81,6 +83,11 @@ struct OnboardingConfig {
 
 // Interface for PaymasterHub Storage Getters — matches org-scoped signatures
 interface IPaymasterHubStorage {
+    function getLiquidity()
+        external
+        view
+        returns (bool initialized, uint256 orgClaims, uint256 fundClaims, uint256 deposit);
+    function previewOrgFunding(bytes32 orgId, uint256 maxCost) external view returns (bytes4);
     function getOrgConfig(bytes32 orgId) external view returns (OrgConfig memory);
     function getBudget(bytes32 orgId, bytes32 key) external view returns (Budget memory);
     function getRule(bytes32 orgId, address target, bytes4 selector) external view returns (Rule memory);
@@ -248,7 +255,8 @@ contract PaymasterHubLens {
         }
 
         if (inGrace) {
-            uint128 spendUsed = org.solidarityUsedThisPeriod;
+            (, uint128 spendUsed) =
+                PaymasterFinanceLib.currentPeriod(org.periodStart, config.registeredAt, org.solidarityUsedThisPeriod);
             spendRemaining = spendUsed < grace.maxSpendDuringGrace ? grace.maxSpendDuringGrace - spendUsed : 0;
             requiresDeposit = false;
             solidarityLimit = uint256(grace.maxSpendDuringGrace);
@@ -272,6 +280,11 @@ contract PaymasterHubLens {
         view
         returns (bool valid, string memory reason)
     {
+        (bool active,,, uint256 deposit) = hub.getLiquidity();
+        if (!active) return (false, "AccountingNotInitialized");
+        bytes calldata paymasterData = userOp.paymasterAndData;
+        if (paymasterData.length < 122) return (false, "InvalidPaymasterData");
+        if (address(bytes20(paymasterData[:20])) != address(hub)) return (false, "InvalidPaymaster");
         // Decode paymasterAndData FIRST and branch on subjectType, mirroring the hub's ordering
         // (M-11/#181): the hub validates onboarding / org-deploy BEFORE any org lookup, and both
         // require the decoded orgId == bytes32(0) (org 0 is never registered). The old lens ran
@@ -281,6 +294,10 @@ contract PaymasterHubLens {
             _decodePaymasterData(userOp.paymasterAndData);
 
         if (version != PAYMASTER_DATA_VERSION) return (false, "InvalidVersion");
+        uint256 callbackGas = uint128(bytes16(paymasterData[36:52]));
+        if (callbackGas < PaymasterLiquidityLib.MIN_POST_OP_GAS) return (false, "PostOpGasTooLow");
+        if (callbackGas > PaymasterLiquidityLib.MAX_POST_OP_GAS) return (false, "PostOpGasTooHigh");
+        if (maxCost > type(uint128).max || maxCost > deposit) return (false, "InsufficientFunds");
 
         // Onboarding sponsorship (global-only, no org registration required).
         if (subjectType == SUBJECT_TYPE_POA_ONBOARDING) {
@@ -362,6 +379,20 @@ contract PaymasterHubLens {
         }
         if (maxCost > available) return (false, "BudgetExceeded");
 
+        bytes4 failure = hub.previewOrgFunding(orgId, maxCost);
+        if (failure == PaymasterLiquidityLib.OrgReconciliationRequired.selector) {
+            return (false, "OrgReconciliationRequired");
+        }
+        if (failure == PaymasterHubErrors.InsufficientOrgBalance.selector) return (false, "InsufficientOrgBalance");
+        if (failure == PaymasterHubErrors.OrgIsBanned.selector) return (false, "OrgIsBanned");
+        if (failure == PaymasterHubErrors.InsufficientDepositForSolidarity.selector) {
+            return (false, "InsufficientDepositForSolidarity");
+        }
+        if (failure == PaymasterHubErrors.GracePeriodSpendLimitReached.selector) {
+            return (false, "GracePeriodSpendLimitReached");
+        }
+        if (failure == PaymasterHubErrors.SolidarityLimitExceeded.selector) return (false, "SolidarityLimitExceeded");
+        if (failure != bytes4(0)) return (false, "InsufficientFunds");
         return (true, "Valid");
     }
 
