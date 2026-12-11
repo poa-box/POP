@@ -1,6 +1,6 @@
 # Protocol security release changes
 
-On December 10, 2026 the Arbitrum voting upgrade went live and Gnosis completed candidate staging. The [deployment record](VOTING-CUTOVER.md#december-10-2026-deployment) lists the active versions, mined transactions and the Gnosis activation that leaves Test6’s old allowlist proposal unexecuted.
+On December 10, 2026 the shared voting upgrades went live on Arbitrum and Gnosis. The [deployment record](VOTING-CUTOVER.md#december-10-2026-deployment) lists the active versions, mined transactions and the Gnosis activation that left Test6’s old allowlist proposal unexecuted.
 
 The proposed release has three distinct effects. Staging deploys the reviewed bytecode. Activating an implementation changes the behavior of proxies following its beacon. Transferring an external protocol to Poa gives that protocol's new controller actual authority. Each has its own authorization and verification. The Arbitrum and Gnosis staging manifest contains the same 25 entries on each chain. The Base relay and target-protocol handoff use separate contracts and transactions. [Candidate manifest](../config/protocol-security-candidates.json) · [Release and rehearsal procedure](PROTOCOL-SECURITY-UPGRADE.md)
 

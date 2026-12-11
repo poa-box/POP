@@ -3,6 +3,7 @@ pragma solidity ^0.8.24;
 
 import {Script, console2} from "forge-std/Script.sol";
 import {Vm} from "forge-std/Vm.sol";
+import {UpgradeableBeacon} from "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
 import {ReleaseSigner} from "../helpers/ReleaseSigner.sol";
 import {LibString} from "solady/utils/LibString.sol";
 import {LibSort} from "solady/utils/LibSort.sol";
@@ -11,6 +12,7 @@ import {PoaManagerSatellite} from "../../src/crosschain/PoaManagerSatellite.sol"
 import {IMailbox} from "../../src/crosschain/interfaces/IHyperlane.sol";
 
 import {RemoteCommand} from "../../src/crosschain/RemoteCommand.sol";
+import {LegacyGnosisReceiverSeal, LegacyGnosisSealAddress} from "./LegacyGnosisReceiverSeal.sol";
 import {PoaManager} from "../../src/PoaManager.sol";
 import {ImplementationRegistry} from "../../src/ImplementationRegistry.sol";
 
@@ -155,9 +157,8 @@ contract StageProtocolRoute is ProtocolRouteRelease {
     }
 }
 
-/// @notice Read the source dispatches and current Gnosis state for the three outstanding historical commands.
-/// @dev Use --rpc-url arbitrum. The full release inventory is a separate, mandatory cutover check.
-contract ReviewLegacyRouteMessages is ProtocolRouteRelease {
+/// @dev Canonical source dispatches and payloads for the three outstanding historical commands.
+abstract contract LegacyRouteMessages is ProtocolRouteRelease {
     struct Dispatch {
         bytes32 id;
         bytes32 transaction;
@@ -168,26 +169,7 @@ contract ReviewLegacyRouteMessages is ProtocolRouteRelease {
         bool registration;
     }
 
-    function run() external {
-        _homeIdentity();
-        console2.log("Legacy Arbitrum Hub paused", HOME.paused());
-        console2.log("Arbitrum manager owner", HOME.poaManager().owner());
-        Dispatch[3] memory messages = _messages();
-        for (uint256 i; i < messages.length; ++i) {
-            _verifyDispatch(messages[i]);
-        }
-
-        vm.createSelectFork(vm.envOr("ROUTE_REMOTE_RPC", string("gnosis")));
-        _remoteIdentity();
-        console2.log("Gnosis block", block.number);
-        console2.log("Legacy Gnosis Satellite paused", REMOTE.paused());
-        console2.log("Gnosis manager owner", REMOTE.poaManager().owner());
-        for (uint256 i; i < messages.length; ++i) {
-            _report(messages[i]);
-        }
-    }
-
-    function _messages() private pure returns (Dispatch[3] memory m) {
+    function _messages() internal pure returns (Dispatch[3] memory m) {
         m[0] = Dispatch(
             0xbc692f58b1b0d8ee0731a056243f9f91ee37a23b7d9c00524411ef2685335381,
             0xc61f1bb0b3c1817980f33409f1de05f82b8ce58dca211c3100a944da7defc9f7,
@@ -217,7 +199,7 @@ contract ReviewLegacyRouteMessages is ProtocolRouteRelease {
         );
     }
 
-    function _verifyDispatch(Dispatch memory m) private {
+    function _verifyDispatch(Dispatch memory m) internal {
         bytes32 sender = bytes32(uint256(uint160(address(HOME))));
         bytes32 receiver = bytes32(uint256(uint160(address(REMOTE))));
         bytes memory body = m.registration
@@ -246,6 +228,35 @@ contract ReviewLegacyRouteMessages is ProtocolRouteRelease {
                 && ids[0].blockHash == sent[0].blockHash && ids[0].topics[1] == id,
             "source DispatchId mismatch"
         );
+    }
+
+    function _checkRetirementCommands() internal {
+        Dispatch[3] memory messages = _messages();
+        for (uint256 i; i < messages.length; ++i) {
+            _verifyDispatch(messages[i]);
+        }
+    }
+}
+
+/// @notice Inspect the three historical commands without approving retirement or sending a transaction.
+contract ReviewLegacyRouteMessages is LegacyRouteMessages {
+    function run() external {
+        _homeIdentity();
+        console2.log("Legacy Arbitrum Hub paused", HOME.paused());
+        console2.log("Arbitrum manager owner", HOME.poaManager().owner());
+        Dispatch[3] memory messages = _messages();
+        for (uint256 i; i < messages.length; ++i) {
+            _verifyDispatch(messages[i]);
+        }
+
+        vm.createSelectFork(vm.envOr("ROUTE_REMOTE_RPC", string("gnosis")));
+        _remoteIdentity();
+        console2.log("Gnosis block", block.number);
+        console2.log("Legacy Gnosis Satellite paused", REMOTE.paused());
+        console2.log("Gnosis manager owner", REMOTE.poaManager().owner());
+        for (uint256 i; i < messages.length; ++i) {
+            _report(messages[i]);
+        }
     }
 
     function _report(Dispatch memory m) private view {
@@ -278,11 +289,16 @@ contract ReviewLegacyRouteMessages is ProtocolRouteRelease {
 /// @notice Rehearse the two-chain wrapper cutover using the same stage constructors and ordered
 /// calls. Pausing the old home and allowing already dispatched messages to settle are separate
 /// production steps. Local forks do not attest the off-chain queue or relay any messages.
-abstract contract ProtocolRouteCutover is ProtocolRouteRelease {
+abstract contract ProtocolRouteCutover is LegacyRouteMessages {
     struct ChainCall {
         uint256 chainId;
         address target;
         bytes data;
+    }
+
+    /// @dev The original preparation path still requires delivery of every command.
+    function _retireThree() internal pure virtual returns (bool) {
+        return false;
     }
 
     function _rehearse(string memory queue)
@@ -295,6 +311,9 @@ abstract contract ProtocolRouteCutover is ProtocolRouteRelease {
         newRemote = vm.envOr("ROUTE_NEW_REMOTE", address(0));
         if (bytes(queue).length != 0) {
             require(newHome != address(0) && newRemote != address(0), "stage both wrappers first");
+            if (_retireThree()) {
+                _checkRetirementSource(queue);
+            }
             require(
                 HOME.paused() && vm.parseJsonAddress(queue, ".sourceMailbox") == address(HOME.mailbox()),
                 "source freeze"
@@ -312,7 +331,14 @@ abstract contract ProtocolRouteCutover is ProtocolRouteRelease {
         _remote();
         if (bytes(queue).length != 0) {
             require(vm.parseJsonAddress(queue, ".destinationMailbox") == REMOTE.mailbox(), "wrong destination mailbox");
-            _checkLegacyDeliveries(vm.parseJsonBytes32Array(queue, ".messageIds"));
+            bytes32[] memory ids = vm.parseJsonBytes32Array(queue, ".messageIds");
+            if (_retireThree()) {
+                _checkFinalized(vm.envUint("ROUTE_REMOTE_BLOCK"));
+                require(REMOTE.paused(), "freeze legacy receiver first");
+                _checkRetirementDestination(ids);
+            } else {
+                _checkLegacyDeliveries(ids, new bytes32[](0));
+            }
         }
         if (newRemote == address(0)) {
             vm.startPrank(ADMIN);
@@ -321,13 +347,23 @@ abstract contract ProtocolRouteCutover is ProtocolRouteRelease {
         }
         PoaManagerSatellite satellite = PoaManagerSatellite(newRemote);
         _checkRemote(satellite, newHome);
-        calls = new ChainCall[](6);
+        bool retiring = _retireThree();
+        address seal = LegacyGnosisSealAddress.predict(newRemote);
+        calls = new ChainCall[](retiring ? 8 : 6);
         calls[0] = ChainCall(42161, address(HOME), abi.encodeCall(HOME.setPaused, (true)));
         calls[1] = ChainCall(100, address(REMOTE), abi.encodeCall(REMOTE.setPaused, (true)));
         calls[2] = ChainCall(100, address(REMOTE), abi.encodeCall(REMOTE.transferPoaManagerOwnership, (newRemote)));
-        calls[3] = ChainCall(42161, newHome, abi.encodeCall(hub.registerSatellite, (100, newRemote)));
-        calls[4] = ChainCall(42161, newHome, abi.encodeCall(hub.transferOwnership, (POA_EXECUTOR)));
-        calls[5] = ChainCall(42161, address(HOME), abi.encodeCall(HOME.transferPoaManagerOwnership, (newHome)));
+        uint256 homeStep = 3;
+        if (retiring) {
+            require(seal.codehash == keccak256(type(LegacyGnosisReceiverSeal).runtimeCode), "stage reviewed seal first");
+            calls[3] = ChainCall(100, address(REMOTE), abi.encodeCall(REMOTE.transferOwnership, (seal)));
+            calls[4] = ChainCall(100, seal, abi.encodeCall(LegacyGnosisReceiverSeal.seal, ()));
+            homeStep = 5;
+        }
+        calls[homeStep] = ChainCall(42161, newHome, abi.encodeCall(hub.registerSatellite, (100, newRemote)));
+        calls[homeStep + 1] = ChainCall(42161, newHome, abi.encodeCall(hub.transferOwnership, (POA_EXECUTOR)));
+        calls[homeStep + 2] =
+            ChainCall(42161, address(HOME), abi.encodeCall(HOME.transferPoaManagerOwnership, (newHome)));
         for (uint256 i; i < calls.length; ++i) {
             ChainCall memory action = calls[i];
             vm.selectFork(action.chainId == 42161 ? homeFork : remoteFork);
@@ -344,10 +380,14 @@ abstract contract ProtocolRouteCutover is ProtocolRouteRelease {
         );
         vm.selectFork(remoteFork);
         require(REMOTE.paused() && satellite.poaManager().owner() == newRemote, "remote cutover failed");
+        if (retiring) {
+            require(REMOTE.owner() == seal && REMOTE.pendingOwner() == address(0), "old receiver not sealed");
+            _checkRetirementDestination(vm.parseJsonBytes32Array(queue, ".messageIds"));
+        }
         _testDispatch(homeFork, remoteFork, hub, satellite);
     }
 
-    function _checkLegacyDeliveries(bytes32[] memory ids) private view {
+    function _checkLegacyDeliveries(bytes32[] memory ids, bytes32[] memory retired) private view {
         require(ids.length >= 71, "incomplete legacy inventory");
         bytes32[] memory historical = new bytes32[](71);
         for (uint256 i; i < historical.length; ++i) {
@@ -357,10 +397,192 @@ abstract contract ProtocolRouteCutover is ProtocolRouteRelease {
             sha256(abi.encodePacked(historical)) == 0xf6f64aeabbfdb2b38bcf57a52105770514af88402504aa0107e6215fe376d32a,
             "historical message set"
         );
+        _checkReportedDeliveries(ILegacyRouteMailbox(REMOTE.mailbox()), ids, retired);
+    }
+
+    function _checkReportedDeliveries(ILegacyRouteMailbox mailbox, bytes32[] memory ids, bytes32[] memory retired)
+        internal
+        view
+    {
         LibSort.sort(ids);
-        ILegacyRouteMailbox mailbox = ILegacyRouteMailbox(REMOTE.mailbox());
+        uint256 skipped;
         for (uint256 i; i < ids.length; ++i) {
-            require((i == 0 || ids[i] != ids[i - 1]) && mailbox.delivered(ids[i]), "duplicate or unresolved delivery");
+            require(i == 0 || ids[i] != ids[i - 1], "duplicate delivery");
+            bool mustBeDelivered = true;
+            for (uint256 j; j < retired.length; ++j) {
+                if (ids[i] == retired[j]) mustBeDelivered = false;
+            }
+            require(mailbox.delivered(ids[i]) == mustBeDelivered, "unexpected legacy delivery status");
+            if (!mustBeDelivered) ++skipped;
+        }
+        require(skipped == retired.length, "retired command missing from inventory");
+    }
+
+    function _retiredIds() private pure returns (bytes32[] memory ids) {
+        Dispatch[3] memory commands = _messages();
+        ids = new bytes32[](commands.length);
+        for (uint256 i; i < ids.length; ++i) {
+            ids[i] = commands[i].id;
+        }
+    }
+
+    function _checkRetirementSet(bytes32[] memory pending) internal pure {
+        bytes32[] memory reviewed = _retiredIds();
+        LibSort.sort(pending);
+        LibSort.sort(reviewed);
+        require(keccak256(abi.encode(pending)) == keccak256(abi.encode(reviewed)), "wrong retirement set");
+    }
+
+    function _checkFinalized(uint256 height) internal {
+        // On Arbitrum NUMBER returns an L1 height; use the ArbSys arbBlockNumber() precompile.
+        // The Gnosis read executes creation code NUMBER; MSTORE(0); RETURN(0,32) in eth_call.
+        require(block.chainid == 100 || block.chainid == 42161, "wrong finality domain");
+        string memory params = block.chainid == 42161
+            ? '[{"to":"0x0000000000000000000000000000000000000064","data":"0xa3b1b31d"},"finalized"]'
+            : '[{"data":"0x4360005260206000f3"},"finalized"]';
+        bytes memory result = vm.rpc("eth_call", params);
+        require(result.length == 32 && height <= abi.decode(result, (uint256)), "unfinalized retirement snapshot");
+    }
+
+    /// @dev The first 71 command IDs are anchored separately. Independently match the remaining IDs
+    /// to filtered source Dispatch logs up through the report's finalized scan boundary.
+    function _checkRetirementSource(string memory queue) internal {
+        uint256 through = vm.parseJsonUint(queue, ".scannedThroughSourceBlock");
+        bytes32 expected = vm.parseJsonBytes32(queue, ".scannedThroughSourceBlockHash");
+        _checkFinalized(through);
+        bytes memory byNumber =
+            vm.rpc("eth_getBlockByNumber", string.concat('["', LibString.toMinimalHexString(through), '",false]'));
+        bytes memory byHash = vm.rpc("eth_getBlockByHash", string.concat('["', vm.toString(expected), '",false]'));
+        require(byNumber.length > 32 && keccak256(byNumber) == keccak256(byHash), "source scan hash");
+        _checkRetirementCommands();
+        bytes32[] memory ids = vm.parseJsonBytes32Array(queue, ".messageIds");
+        uint256 size = vm.envOr("ROUTE_LOG_BLOCK_RANGE", uint256(1000000));
+        require(size > 0 && size <= 1000000, "invalid route log range");
+        bytes32[] memory topics = new bytes32[](4);
+        topics[0] = keccak256("Dispatch(address,uint32,bytes32,bytes)");
+        topics[1] = bytes32(uint256(uint160(address(HOME))));
+        topics[2] = bytes32(uint256(100));
+        topics[3] = bytes32(uint256(uint160(address(REMOTE))));
+        uint256 index = 71;
+        address mailbox = address(HOME.mailbox());
+        for (uint256 lo = 527215386; lo <= through; lo += size) {
+            uint256 hi = lo + size - 1;
+            if (hi > through) hi = through;
+            Vm.EthGetLogs[] memory logs = vm.eth_getLogs(lo, hi, mailbox, topics);
+            require(logs.length < 1000, "reduce route log range");
+            for (uint256 j; j < logs.length; ++j) {
+                Vm.EthGetLogs memory event_ = logs[j];
+                require(
+                    !event_.removed && event_.emitter == mailbox && event_.blockNumber >= lo && event_.blockNumber <= hi
+                        && keccak256(abi.encode(event_.topics)) == keccak256(abi.encode(topics)),
+                    "unexpected source log"
+                );
+                _matchSourceDispatch(ids, index++, event_.data);
+            }
+        }
+        require(index == ids.length, "source dispatch inventory mismatch");
+    }
+
+    function _matchSourceDispatch(bytes32[] memory ids, uint256 index, bytes memory logData) internal pure {
+        require(
+            index < ids.length && keccak256(abi.decode(logData, (bytes))) == ids[index], "unreported source dispatch"
+        );
+    }
+
+    function _checkRetirementDestination(bytes32[] memory ids) internal view {
+        _remoteIdentity();
+        _checkLegacyDeliveries(ids, _retiredIds());
+        _checkRetirementModules();
+    }
+
+    function _checkRetirementModules() internal view {
+        PoaManager manager = REMOTE.poaManager();
+        ImplementationRegistry registry = manager.registry();
+        require(
+            address(manager) == 0x794fD39e75140ee1545B1B022E5486B7c863789b
+                && address(registry) == 0x72c16812aE2a6819F4d0D9E432A3818712fa5c63
+                && address(registry).codehash == 0xcb6bb22cf0d4a118bcc26cf30cd1a214b098d1df591bbbadc58a459204d8b78b
+                && registry.owner() == address(manager),
+            "unexpected Gnosis registry"
+        );
+        bytes32 beaconSlot = bytes32(uint256(keccak256("eip1967.proxy.beacon")) - 1);
+        address registryRoot = address(uint160(uint256(vm.load(address(registry), beaconSlot))));
+        require(registryRoot == 0x1Db2a05A5E019300cD0dcba91185c488e3C01b4d, "unexpected registry root");
+        _checkRoot(
+            manager,
+            "ImplementationRegistry",
+            registryRoot,
+            0x7b3f73210a5e36a58fc92decc22410c5cf0f558e4041965978ac19478b2f0ae2
+        );
+        Dispatch[3] memory historical = _messages();
+        _checkSupersession(
+            manager,
+            registry,
+            historical[0],
+            "v10",
+            0x0a164962bDc5A05457CE646aBE4521dc08E48a9B,
+            0xafaef42ead9044655df033e20ae5c2f40c0b20f5b389c4d54442ef24e10c5820
+        );
+        _checkSupersession(
+            manager,
+            registry,
+            historical[1],
+            "v21",
+            0x2f48EB6Ed3D6C37bF8858c39a32262867ba67293,
+            0x913c6be26e9659051aafeb839e860dc219928d1198397b0921355b04768b6ded
+        );
+        _checkSupersession(
+            manager,
+            registry,
+            historical[2],
+            "v-zkemail-5",
+            0x0EE150105A3B124df40aaB116Ddab53c57567Ff5,
+            0xef5307d62c07726f7d37a0a0f90131446c0e0799d113771c82016e6aa71c549f
+        );
+    }
+
+    function _checkRoot(PoaManager manager, string memory name, address root, bytes32 implementationHash)
+        private
+        view
+        returns (address impl)
+    {
+        require(
+            manager.getBeaconById(keccak256(bytes(name))) == root
+                && root.codehash == 0x622db85ee8921a9cb5b87a696140dca7674514aa05ebe8944caccd4da4a152c6
+                && UpgradeableBeacon(root).owner() == address(manager),
+            "unexpected live module root"
+        );
+        impl = UpgradeableBeacon(root).implementation();
+        require(impl.codehash == implementationHash, "unexpected active implementation");
+    }
+
+    function _checkSupersession(
+        PoaManager manager,
+        ImplementationRegistry registry,
+        Dispatch memory old,
+        string memory currentVersion,
+        address root,
+        bytes32 implementationHash
+    ) private view {
+        address active = _checkRoot(manager, old.name, root, implementationHash);
+        require(
+            active != old.requested && registry.getImplementation(old.name, currentVersion) == active
+                && registry.getLatestImplementation(old.name) == active,
+            "superseding version changed"
+        );
+        if (old.registration) {
+            require(registry.getImplementation(old.name, "v1") == old.requested, "registration not preserved");
+        } else {
+            require(old.requested.code.length == 0, "review newly deployed historical candidate");
+            try registry.getImplementation(old.name, "v2") returns (address) {
+                revert("review newly registered v2");
+            } catch (bytes memory reason) {
+                require(
+                    keccak256(reason)
+                        == keccak256(abi.encodeWithSelector(ImplementationRegistry.VersionUnknown.selector)),
+                    "unexpected registry error"
+                );
+            }
         }
     }
 
@@ -443,10 +665,17 @@ contract RehearseProtocolRoute is ProtocolRouteCutover {
 /// @notice Return unsigned cutover calls after the incumbent freezes the old home and the
 /// complete legacy mailbox inventory at finalized blocks has been independently reviewed.
 contract PrepareProtocolRoute is ProtocolRouteCutover {
-    function run(string calldata file, bytes32 digest) external returns (ChainCall[] memory calls) {
+    function run(string memory file, bytes32 digest) public returns (ChainCall[] memory calls) {
         string memory queue = vm.readFile(file);
-        require(sha256(bytes(queue)) == digest && vm.parseJsonBool(queue, ".drained"), "legacy route not drained");
-        require(vm.parseJsonBytes32Array(queue, ".pendingIds").length == 0, "pending legacy deliveries");
+        require(sha256(bytes(queue)) == digest, "queue digest mismatch");
+        bool drained = vm.parseJsonBool(queue, ".drained");
+        bytes32[] memory pending = vm.parseJsonBytes32Array(queue, ".pendingIds");
+        if (_retireThree()) {
+            require(!drained, "inconsistent retirement inventory");
+            _checkRetirementSet(pending);
+        } else {
+            require(drained && pending.length == 0, "legacy route not drained");
+        }
         require(
             vm.parseJsonUint(queue, ".sourceDomain") == 42161 && vm.parseJsonUint(queue, ".destinationDomain") == 100
                 && vm.parseJsonAddress(queue, ".hub") == address(HOME)
@@ -462,5 +691,13 @@ contract PrepareProtocolRoute is ProtocolRouteCutover {
             "wrong queue snapshot"
         );
         (,, calls) = _rehearse(queue);
+    }
+}
+
+/// @notice Produce unsigned cutover calls for the three superseded commands on the frozen route.
+/// Their mailbox flags remain false after the retired receiver loses manager authority and is permanently sealed.
+contract PrepareProtocolRouteWithThreeRetirements is PrepareProtocolRoute {
+    function _retireThree() internal pure override returns (bool) {
+        return true;
     }
 }

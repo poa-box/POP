@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Verify Hyperlane delivery for the installed Poa Arbitrum Hub -> Gnosis Satellite.
 Requires archive JSON-RPC endpoints with eth_getLogs and Foundry cast. Read-only.
-Exit 0 for a fully delivered route, 2 for undelivered messages, 1 for inconclusive evidence.
+Exit 0 for the requested check, 2 for undelivered messages in delivery mode, 1 for inconclusive evidence.
+Retirement mode requires a frozen route and the three reviewed exceptions. Its report keeps drained=false.
 """
 import argparse
 from concurrent.futures import ThreadPoolExecutor
@@ -27,6 +28,17 @@ SOURCE, DEST = 42161, 100
 BASELINE_HEIGHT = 527_215_385
 BASELINE_HASH = "0x4b33f71b573920614056d35d002de47cec7b2f57ccb05d9185b003b134a9ffbd"
 BASELINE_ID_DIGEST = "f6f64aeabbfdb2b38bcf57a52105770514af88402504aa0107e6215fe376d32a"
+
+
+# Fixed dispatch IDs and source transactions for the named retirement ceremony.
+RETIREMENTS = {
+    "0xbc692f58b1b0d8ee0731a056243f9f91ee37a23b7d9c00524411ef2685335381":
+        "0xc61f1bb0b3c1817980f33409f1de05f82b8ce58dca211c3100a944da7defc9f7",
+    "0x88ebc17d59b0fe9c7f8cee5071c2a04f673bf63be1cf55e15a9e903258abea94":
+        "0x230bdd44c9ba0731fff437a0b6edb4006273a38631e1cadd086c7c6b173e0bd4",
+    "0x83bb4226c18564437ea5432c524b33d3184efe9be7cc70ce1f74daeabe7c691a":
+        "0xc4a02e6fbaa16c566fc988131e1dc86638ea3e481356e5a171758a10557dd16e",
+}
 
 
 def check(condition, explanation):
@@ -108,15 +120,43 @@ def last_block_at(source, pinned, timestamp):
     return lo
 
 
+def aligned_pins(source, dest):
+    """Select closed source and destination snapshots with finality covering their time gap."""
+    _, _, source_time = source.block("finalized")
+    remote, _, remote_time = dest.block("finalized")
+    if remote_time >= source_time:
+        remote = last_block_at(dest, 0, source_time - 1)
+    remote_header = dest.block(remote)
+    origin = last_block_at(source, BASELINE_HEIGHT, remote_header[2])
+    return source.block(origin), remote_header
+
+
+def verify_retirements(messages):
+    pending = {m["messageId"]: m["sourceTx"] for m in messages if not m["delivered"]}
+    check(pending == RETIREMENTS, "Pending dispatches differ from the three reviewed original transactions")
+
+
 def reconcile(args):
     source, dest = Chain(args.arbitrum_rpc), Chain(args.gnosis_rpc)
     state = Chain(args.arbitrum_state_rpc) if args.arbitrum_state_rpc else source
+    pins = (args.arbitrum_block, args.arbitrum_block_hash, args.gnosis_block, args.gnosis_block_hash)
+    if all(pin is None for pin in pins):
+        home, remote = aligned_pins(state, dest)
+        args.arbitrum_block, args.arbitrum_block_hash, _ = home
+        args.gnosis_block, args.gnosis_block_hash, _ = remote
+    else:
+        check(all(pin is not None for pin in pins), "Supply all four block/hash inputs for an explicit snapshot")
     origin, destination = args.arbitrum_block, args.gnosis_block
     ts = source.pinned(origin, args.arbitrum_block_hash, SOURCE)
     if state is not source:
         state.pinned(origin, args.arbitrum_block_hash, SOURCE)
     td = dest.pinned(destination, args.gnosis_block_hash, DEST)
     check(td >= ts, "Choose a Gnosis snapshot at or after the source snapshot")
+    if args.retire_reviewed_three:
+        paused = cast("sig", "paused()")
+        check(state.call(HUB, paused, origin) == word("1"), "Legacy Hub freeze is absent at the finalized pin")
+        check(dest.call(SATELLITE, paused, destination) == word("1"),
+              "Legacy Satellite freeze is absent at the finalized pin")
     last = last_block_at(source, origin, td)
     _, last_hash, _ = source.block(last)
     for chain, account, method, expected, at in [
@@ -203,6 +243,7 @@ def reconcile(args):
                   "Missing destination ProcessId")
             tx = ids[0]["transactionHash"]
             receipt = dest.rpc("eth_getTransactionReceipt", tx)
+            check(isinstance(receipt, dict), f"Missing historical destination receipt {tx}")
             check(receipt["status"] == "0x1" and receipt["transactionHash"] == tx
                   and receipt["blockHash"] == ids[0]["blockHash"] and int(receipt["blockNumber"], 16) == height
                   and any(log["address"].lower() == DEST_MAILBOX and log["topics"] == [process_id, mid]
@@ -222,6 +263,8 @@ def reconcile(args):
         historical = [bytes.fromhex(msg["messageId"][2:]) for msg in messages if msg["sourceBlock"] <= BASELINE_HEIGHT]
         check(hashlib.sha256(b"".join(historical)).hexdigest() == BASELINE_ID_DIGEST,
               "Historical message set differs from the independently reconciled source receipt inventory")
+    if args.retire_reviewed_three:
+        verify_retirements(messages)
     pending = [r["messageId"] for r in messages if not r["delivered"]]
     check(source.block(last)[1] == last_hash and source.block(origin)[1] == args.arbitrum_block_hash.lower()
           and dest.block(destination)[1] == args.gnosis_block_hash.lower(), "Pinned block changed during read")
@@ -241,11 +284,14 @@ def publish(path, value):
 
 
 def main():
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--arbitrum-block", type=int, required=True)
-    parser.add_argument("--gnosis-block", type=int, required=True)
-    parser.add_argument("--arbitrum-block-hash", required=True)
-    parser.add_argument("--gnosis-block-hash", required=True)
+    parser = argparse.ArgumentParser(description=__doc__,
+                                     epilog="Omit all block and hash arguments to select aligned finalized snapshots.")
+    parser.add_argument("--arbitrum-block", type=int)
+    parser.add_argument("--gnosis-block", type=int)
+    parser.add_argument("--arbitrum-block-hash")
+    parser.add_argument("--gnosis-block-hash")
+    parser.add_argument("--retire-reviewed-three", action="store_true",
+                        help="Require both freezes and exactly the three reviewed undelivered commands.")
     parser.add_argument("--arbitrum-rpc", default=os.getenv("ARBITRUM_RPC_URL", "https://arb1.arbitrum.io/rpc"))
     parser.add_argument("--arbitrum-state-rpc", default=os.getenv("ARBITRUM_ARCHIVE_STATE_RPC_URL"),
                         help="Optional alternate archive for historical eth_call. Validated against the same source pin.")
@@ -262,6 +308,9 @@ def main():
         print(f"Queue verification inconclusive: {exc}", file=sys.stderr)
         return 1
     print(f"Verified {len(report['messageIds'])} dispatches; {len(report['pendingIds'])} undelivered.")
+    if args.retire_reviewed_three:
+        print("Both freezes verified. Retirement inventory only; delivery status remains unchanged.")
+        return 0
     return 0 if report["drained"] else 2
 
 
