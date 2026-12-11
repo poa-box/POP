@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 pragma solidity ^0.8.24;
 
-import {Script} from "forge-std/Script.sol";
+import {Script, console2} from "forge-std/Script.sol";
+import {Vm} from "forge-std/Vm.sol";
+import {ReleaseSigner} from "../helpers/ReleaseSigner.sol";
 import {LibString} from "solady/utils/LibString.sol";
 import {LibSort} from "solady/utils/LibSort.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
@@ -10,6 +12,7 @@ import {IMailbox} from "../../src/crosschain/interfaces/IHyperlane.sol";
 
 import {RemoteCommand} from "../../src/crosschain/RemoteCommand.sol";
 import {PoaManager} from "../../src/PoaManager.sol";
+import {ImplementationRegistry} from "../../src/ImplementationRegistry.sol";
 
 interface IRouteFeeQuote {
     function quoteDispatch(uint32 destination, bytes32 recipient, bytes calldata message)
@@ -31,15 +34,22 @@ abstract contract ProtocolRouteRelease is Script {
     address internal constant POA_EXECUTOR = 0xB1ff2Bd0231770ccc91801aa1fae4b3226E1fE41;
     bytes32 internal constant MANAGER_HASH = 0xcb0db1370cd6336585c28579963d44e29fc698cff4a82728b4adb638441e0883;
 
-    function _home() internal view {
+    function _homeIdentity() internal view {
         require(
             block.chainid == 42161
                 && address(HOME).codehash == 0xea5c17ca5577e21f103b76d92752c5980768c4cec96b658757cb564e22e16319,
             "unexpected home wrapper"
         );
         require(
-            HOME.owner() == ADMIN && HOME.pendingOwner() == POA_EXECUTOR && HOME.poaManager().owner() == address(HOME)
-                && address(HOME.poaManager()).codehash == MANAGER_HASH && HOME.mailbox().localDomain() == 42161,
+            address(HOME.poaManager()).codehash == MANAGER_HASH && HOME.mailbox().localDomain() == 42161,
+            "home manager or mailbox"
+        );
+    }
+
+    function _home() internal view {
+        _homeIdentity();
+        require(
+            HOME.owner() == ADMIN && HOME.pendingOwner() == POA_EXECUTOR && HOME.poaManager().owner() == address(HOME),
             "home custody"
         );
         require(HOME.activeSatelliteCount() == 1, "review route set");
@@ -54,22 +64,28 @@ abstract contract ProtocolRouteRelease is Script {
         }
     }
 
-    function _remote() internal view {
+    function _remoteIdentity() internal view {
         require(
             block.chainid == 100
                 && address(REMOTE).codehash == 0xa462c5db7acab7582c495d67a7cfaabd43ba6a1de541a28aa24d82012e788756,
             "unexpected remote wrapper"
         );
         require(
-            REMOTE.owner() == ADMIN && REMOTE.pendingOwner() == address(0)
-                && REMOTE.poaManager().owner() == address(REMOTE)
-                && address(REMOTE.poaManager()).codehash == MANAGER_HASH
-                && IMailbox(REMOTE.mailbox()).localDomain() == 100,
-            "remote custody"
+            address(REMOTE.poaManager()).codehash == MANAGER_HASH && IMailbox(REMOTE.mailbox()).localDomain() == 100,
+            "remote manager or mailbox"
         );
         require(
             REMOTE.hubDomain() == 42161 && REMOTE.hubAddress() == bytes32(uint256(uint160(address(HOME)))),
             "legacy origin"
+        );
+    }
+
+    function _remote() internal view {
+        _remoteIdentity();
+        require(
+            REMOTE.owner() == ADMIN && REMOTE.pendingOwner() == address(0)
+                && REMOTE.poaManager().owner() == address(REMOTE),
+            "remote custody"
         );
     }
 
@@ -112,9 +128,12 @@ contract StageProtocolRoute is ProtocolRouteRelease {
     function run() external returns (address candidate) {
         if (block.chainid == 42161) {
             _home();
-            vm.startBroadcast(ADMIN);
-            candidate = address(_deployHome());
-            vm.stopBroadcast();
+            candidate = vm.envOr("ROUTE_NEW_HOME", address(0));
+            if (candidate == address(0)) {
+                ReleaseSigner.startBroadcast(vm, ADMIN);
+                candidate = address(_deployHome());
+                vm.stopBroadcast();
+            }
             _checkHome(PoaManagerHub(payable(candidate)));
         } else {
             _remote();
@@ -124,10 +143,134 @@ contract StageProtocolRoute is ProtocolRouteRelease {
             _home();
             _checkHome(PoaManagerHub(payable(home)));
             vm.selectFork(fork);
-            vm.startBroadcast(ADMIN);
-            candidate = address(_deployRemote(home));
-            vm.stopBroadcast();
+            candidate = vm.envOr("ROUTE_NEW_REMOTE", address(0));
+            if (candidate == address(0)) {
+                ReleaseSigner.startBroadcast(vm, ADMIN);
+                candidate = address(_deployRemote(home));
+                vm.stopBroadcast();
+            }
             _checkRemote(PoaManagerSatellite(candidate), home);
+        }
+        console2.log("Reviewed staged wrapper", candidate);
+    }
+}
+
+/// @notice Read the source dispatches and current Gnosis state for the three outstanding historical commands.
+/// @dev Use --rpc-url arbitrum. The full release inventory is a separate, mandatory cutover check.
+contract ReviewLegacyRouteMessages is ProtocolRouteRelease {
+    struct Dispatch {
+        bytes32 id;
+        bytes32 transaction;
+        uint64 height;
+        uint32 nonce;
+        string name;
+        address requested;
+        bool registration;
+    }
+
+    function run() external {
+        _homeIdentity();
+        console2.log("Legacy Arbitrum Hub paused", HOME.paused());
+        console2.log("Arbitrum manager owner", HOME.poaManager().owner());
+        Dispatch[3] memory messages = _messages();
+        for (uint256 i; i < messages.length; ++i) {
+            _verifyDispatch(messages[i]);
+        }
+
+        vm.createSelectFork(vm.envOr("ROUTE_REMOTE_RPC", string("gnosis")));
+        _remoteIdentity();
+        console2.log("Gnosis block", block.number);
+        console2.log("Legacy Gnosis Satellite paused", REMOTE.paused());
+        console2.log("Gnosis manager owner", REMOTE.poaManager().owner());
+        for (uint256 i; i < messages.length; ++i) {
+            _report(messages[i]);
+        }
+    }
+
+    function _messages() private pure returns (Dispatch[3] memory m) {
+        m[0] = Dispatch(
+            0xbc692f58b1b0d8ee0731a056243f9f91ee37a23b7d9c00524411ef2685335381,
+            0xc61f1bb0b3c1817980f33409f1de05f82b8ce58dca211c3100a944da7defc9f7,
+            447439926,
+            2428997,
+            "QuickJoin",
+            0x8cB2753414485341C049176D21C4ba25c4E603CB,
+            false
+        );
+        m[1] = Dispatch(
+            0x88ebc17d59b0fe9c7f8cee5071c2a04f673bf63be1cf55e15a9e903258abea94,
+            0x230bdd44c9ba0731fff437a0b6edb4006273a38631e1cadd086c7c6b173e0bd4,
+            447439929,
+            2428998,
+            "OrgDeployer",
+            0x88f905a0Bc6Fb709ce18d611cA5A15a8df844d19,
+            false
+        );
+        m[2] = Dispatch(
+            0x83bb4226c18564437ea5432c524b33d3184efe9be7cc70ce1f74daeabe7c691a,
+            0xc4a02e6fbaa16c566fc988131e1dc86638ea3e481356e5a171758a10557dd16e,
+            476969068,
+            2466686,
+            "ZkEmailInvites",
+            0x275d4B3c42A3eAE3758E90e8BF276c012c849d2E,
+            true
+        );
+    }
+
+    function _verifyDispatch(Dispatch memory m) private {
+        bytes32 sender = bytes32(uint256(uint160(address(HOME))));
+        bytes32 receiver = bytes32(uint256(uint160(address(REMOTE))));
+        bytes memory body = m.registration
+            ? abi.encode(uint8(2), m.name, m.requested)
+            : abi.encode(uint8(1), m.name, m.requested, "v2");
+        bytes32 id = keccak256(abi.encodePacked(uint8(3), m.nonce, uint32(42161), sender, uint32(100), receiver, body));
+        require(id == m.id, "reviewed command mismatch");
+        bytes32[] memory topics = new bytes32[](4);
+        topics[0] = keccak256("Dispatch(address,uint32,bytes32,bytes)");
+        topics[1] = sender;
+        topics[2] = bytes32(uint256(100));
+        topics[3] = receiver;
+        address mailbox = address(HOME.mailbox());
+        Vm.EthGetLogs[] memory sent = vm.eth_getLogs(m.height, m.height, mailbox, topics);
+        require(
+            sent.length == 1 && !sent[0].removed && sent[0].emitter == mailbox && sent[0].blockNumber == m.height
+                && sent[0].transactionHash == m.transaction && keccak256(abi.decode(sent[0].data, (bytes))) == id,
+            "source dispatch mismatch"
+        );
+        topics = new bytes32[](2);
+        topics[0] = keccak256("DispatchId(bytes32)");
+        topics[1] = id;
+        Vm.EthGetLogs[] memory ids = vm.eth_getLogs(m.height, m.height, mailbox, topics);
+        require(
+            ids.length == 1 && !ids[0].removed && ids[0].emitter == mailbox && ids[0].transactionHash == m.transaction
+                && ids[0].blockHash == sent[0].blockHash && ids[0].topics[1] == id,
+            "source DispatchId mismatch"
+        );
+    }
+
+    function _report(Dispatch memory m) private view {
+        PoaManager manager = REMOTE.poaManager();
+        bytes32 typeId = keccak256(bytes(m.name));
+        address beacon = address(manager.beacons(typeId));
+        ImplementationRegistry registry = manager.registry();
+        console2.log(m.name, m.registration ? "register v1" : "upgrade to v2");
+        console2.log("  Hyperlane ID", vm.toString(m.id));
+        console2.log("  Delivered", ILegacyRouteMailbox(REMOTE.mailbox()).delivered(m.id));
+        console2.log("  Requested Gnosis implementation", m.requested);
+        console2.log("  Requested implementation code bytes", m.requested.code.length);
+        console2.log("  Installed beacon", beacon);
+        if (beacon != address(0)) {
+            console2.log("  Installed implementation", manager.getCurrentImplementationById(typeId));
+            console2.log("  Registry latest", registry.getLatestImplementation(m.name));
+        }
+        try registry.getImplementation(m.name, m.registration ? "v1" : "v2") returns (address registered) {
+            console2.log("  Registered at requested version", registered);
+        } catch (bytes memory reason) {
+            require(
+                keccak256(reason) == keccak256(abi.encodeWithSelector(ImplementationRegistry.VersionUnknown.selector)),
+                "unexpected registry error"
+            );
+            console2.log("  Requested version absent from registry");
         }
     }
 }
@@ -227,7 +370,7 @@ abstract contract ProtocolRouteCutover is ProtocolRouteRelease {
         string memory height,
         string memory queue,
         string memory hashKey
-    ) private returns (uint256) {
+    ) internal virtual returns (uint256) {
         string memory rpc = vm.envOr(setting, fallbackRpc);
         uint256 number = vm.envUint(height);
         uint256 fork = vm.createSelectFork(rpc, number);

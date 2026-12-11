@@ -12,7 +12,7 @@ HybridVoting v15 and DirectDemocracyVoting v15 govern how proposals pass. Execut
 
 The Arbitrum and Gnosis package contains 25 deployments. Alongside both voting contracts and the Executor, it includes MembershipAuthority, ParticipationToken, GovernanceFactory, the organization registry and deployer, EducationHub, TaskManager, PaymentManager, PaymasterHub, AuthorityRouter, UniversalAccountRegistry, the passkey wallet and its recovery fallback, and nine linked libraries. The Hub/Satellite replacement and the Base relay have separate deployment paths.
 
-The [release change inventory](PROTOCOL-SECURITY-CHANGES.md) explains the behavior change and reason for each implementation. DCP executed its four recovery ballots through its installed v14 governor and v6 Executor. Both treasury beacons now follow their shared Gnosis roots. DCP’s six outstanding bounties need 280 BREAD across three projects. Test6 #40 still needs its own governance disposition before Gnosis voting activation. Voting v15 snapshots each organization’s configured quorum and support threshold. Under Arbitrum Poa’s existing configuration one eligible voter can pass a binding decision. DCP’s approved quorum requires two. Both organizations have a 50% support threshold.
+The [release change inventory](PROTOCOL-SECURITY-CHANGES.md) explains the behavior change and reason for each implementation. DCP executed its four recovery ballots through its installed v14 governor and v6 Executor. Both treasury beacons now follow their shared Gnosis roots. DCP’s six outstanding bounties need 280 BREAD across three projects. The [Gnosis voting operator](VOTING-CUTOVER.md#finish-the-gnosis-voting-release) can leave Test6 #40 unexecuted and require a fresh vote to change its allowlist. Voting v15 snapshots each organization’s configured quorum and support threshold. Under Arbitrum Poa’s existing configuration one eligible voter can pass a binding decision. DCP’s approved quorum requires two. Both organizations have a 50% support threshold.
 
 From the repository root, use the same per-chain Forge workflow as Wave G. These two commands use the December 10 reviewed inventories and require no key.
 
@@ -41,6 +41,17 @@ forge script "$probe" --fork-url "${GNOSIS_ARCHIVE:-https://gnosis.gateway.tende
 ```
 
 At the December 10 pins the voting rehearsal tested both voting beacons and their three dependencies. Gnosis has six deliberately retired organizations whose zero-authority state must be preserved. Ten closed Test6 ballots (31–39 and 41) had zero voting power. Proposal 40 had an approved action that replaced Test6’s email-join allowlist when finalized through its installed v14 governor on a disposable fork. Its live disposition matters before switching Test6 to v15. To rehearse the result of finalizing it first, run `SimGnosisAfterProposal40` using the same Gnosis fork as above. The [release runbook](LIVE-UPGRADE-REHEARSAL.md) lists the other activation conditions.
+
+## Outstanding production actions after voting
+
+The December 10 checks below are independent of the four Gnosis voting-root changes. Refresh the balances and queue before their respective migrations.
+
+| Component | What still needs to happen |
+| --- | --- |
+| Arbitrum → Gnosis governance route | Reconcile the three old dispatches for QuickJoin v2, OrgDeployer v2 and ZkEmailInvites, then migrate the two managers. The current wallet owns the legacy wrappers. Keep the March nomination pending while migrating. After the successor route is active, use Poa governance to transfer the replacement Hub to the timelock whose proposer and canceller are both Poa’s Executor. [Route procedure](LIVE-UPGRADE-REHEARSAL.md#arbitrum-to-gnosis-wrapper-replacement) · [Handoff commands](../deploy/PROTOCOL-HANDOFF.md#existing-poa-organization-on-arbitrum) |
+| Treasury | Arbitrum Poa’s TaskManager held 15 USDC against 7.911 USDC in open commitments. Its project allocations need Poa approval. DCP’s TaskManager held zero BREAD against 280 BREAD in open commitments across projects 2, 3 and 4 (80, 100 and 100 BREAD). DCP must reconcile the obligations and authorize the resulting budgets before activating TaskManager v10. Its four recovery votes already restored the shared treasury roots. [Treasury reconciliation](TREASURY-REHEARSAL.md) |
+| Paymasters | At Arbitrum block 532188506 and Gnosis block 49724605 the backing shortfalls were 0.000005689291331510 ETH and 0.22143172575 xDAI, respectively. Reconcile live claims and funding before activating v21. [Paymaster procedure](PAYMASTER_LIQUIDITY_MIGRATION.md) |
+| Other modules and Base | Wallet adoption, factory and registry activation, router replacement and issuer configuration have module-specific checks. Base cash-out still requires historical order reconciliation, transmitter correction and a verified provider callback. External protocols retain their own administrators until each target grants Poa authority. [Module inventory](PROTOCOL-SECURITY-CHANGES.md) · [Base operator checks](GOVERNANCE-AND-CASHOUT-GATES.md#base-orders-and-funded-bridge) |
 
 ## Release scope
 

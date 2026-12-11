@@ -119,6 +119,22 @@ On local forks the ceremony paused the old home and receiver, transferred custod
 
 **The live route cannot pass the queue check at these snapshots.** Of 71 dispatches, 68 had matching successful destination receipts. Gnosis still reported three undelivered IDs. The original QuickJoin v2 and OrgDeployer v2 candidates had no Gnosis code at the pinned block. ZkEmailInvites already had a registered type. Replaying these messages to clear a counter could change or conflict with current state. Any decision to permanently retire them requires a separate reviewed disposition.
 
+From the repository root, inspect those original dispatches and the current Gnosis mailbox and registry with Forge. This check needs RPC reads on both chains. It sends no transactions.
+
+```sh
+export FOUNDRY_PROFILE=production
+ROUTE_REMOTE_RPC=https://gnosis-rpc.publicnode.com forge script \
+  script/upgrades/UpgradeProtocolRoute.s.sol:ReviewLegacyRouteMessages --rpc-url arbitrum
+```
+
+A second check at finalized Gnosis block 49724716 confirmed the following commands were still undelivered. The existing manager and the receiving mailbox are separate contracts. A module can already exist on Gnosis while the old message remains undelivered.
+
+| Old command | Destination state at the check | Original dispatch |
+| --- | --- | --- |
+| Upgrade QuickJoin to v2 | The requested implementation address had no code and the v2 version had no registry entry. | [Arbitrum transaction](https://arbiscan.io/tx/0xc61f1bb0b3c1817980f33409f1de05f82b8ce58dca211c3100a944da7defc9f7) |
+| Upgrade OrgDeployer to v2 | The requested implementation address had no code and the v2 version had no registry entry. | [Arbitrum transaction](https://arbiscan.io/tx/0x230bdd44c9ba0731fff437a0b6edb4006273a38631e1cadd086c7c6b173e0bd4) |
+| Register ZkEmailInvites | The module already had a beacon. The registered v1 matched the requested address, and the current implementation was a later version. | [Arbitrum transaction](https://arbiscan.io/tx/0xc4a02e6fbaa16c566fc988131e1dc86638ea3e481356e5a171758a10557dd16e) |
+
 To check a freeze, pause new dispatches on the legacy home through its actual owner, verify that the pause is finalized and keep the legacy receiver available during reconciliation. Set `ROUTE_HOME_LOG_RPC` to an Arbitrum provider with complete historical logs. The home state RPC may use a separate archive provider. Supply independently verified, finalized hashes for both chains. The destination timestamp must be at least the source timestamp. The verifier extends the source scan through that time, checks DispatchId pairings and destination deliveries, and writes an inventory. Exit status 2 identifies unresolved dispatches. An RPC error or an incomplete check returns 1. Require a successful fresh invocation for release preparation.
 
 ```sh

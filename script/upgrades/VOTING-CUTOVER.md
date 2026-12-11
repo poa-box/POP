@@ -5,9 +5,45 @@
 | Network | Verified on chain | Next step |
 | --- | --- | --- |
 | Arbitrum One | All 25 candidate runtimes matched the release manifest. The shared roots now select Executor v7, MembershipAuthority v2, DirectDemocracyVoting v15 and HybridVoting v15. Poa retained quorum 0 and 50% support. Both of its governors returned zero for the optional minimum voting duration, review delay and execution window. [Last governor activation](https://arbiscan.io/tx/0x5dd575f13c52f1024362ee3804893d738bb996832e00a1428aab7b67de7496b4) | Voting activation is complete. |
-| Gnosis | All 25 candidate runtimes matched the same manifest. Executor v6, MembershipAuthority v1 and both v14 governors remained active. DCP completed its four recovery ballots and retained quorum 2 and 50% support. [Last staging transaction](https://gnosis.blockscout.com/tx/0x4a32ddbbff11c9126b04204e367c3433907f6eabefa6c6872beec1b1552e62c8) | Test6 must resolve proposal #40 under its installed governor. Its approved action replaces Test6’s email-join allowlist. After resolution, run the Gnosis dependency and voting activation commands below and verify the roots. |
+| Gnosis | All 25 candidate runtimes matched the same manifest. Executor v6, MembershipAuthority v1 and both v14 governors remained active. DCP completed its four recovery ballots and retained quorum 2 and 50% support. [Last staging transaction](https://gnosis.blockscout.com/tx/0x4a32ddbbff11c9126b04204e367c3433907f6eabefa6c6872beec1b1552e62c8) | The release wallet can activate the four shared roots and leave the approved Test6 test ballot #40 unexecuted. Under v15, applying that allowlist change would require a fresh vote. [Gnosis commands](#finish-the-gnosis-voting-release) |
 
 ParticipationToken v9 remains active on both chains. External protocol custody, treasury funding and the other staged implementations have separate release procedures. [Release inventory](PROTOCOL-SECURITY-CHANGES.md)
+
+## Finish the Gnosis voting release
+
+Gnosis staging is complete. Run this from the repository root. Forge uses the release signer in the existing local environment. Each line runs only after the preceding command succeeds.
+
+```sh
+export FOUNDRY_PROFILE=production
+RPC=https://gnosis-rpc.publicnode.com
+VOTE=script/upgrades/ActivateProtocolVoting.s.sol:ActivateVotingGnosisWithTest6Reproposal
+
+forge script "$VOTE" --sig 'activateDependencies()' --rpc-url "$RPC" --compute-units-per-second 100 --broadcast --slow &&
+forge script "$VOTE" --rpc-url "$RPC" --compute-units-per-second 100 --broadcast --slow &&
+forge script "$VOTE" --sig 'verify()' --rpc-url "$RPC" --compute-units-per-second 100
+```
+
+The first two owner transactions install Executor v7 and MembershipAuthority v2 through the Gnosis Satellite. The next two install DirectDemocracyVoting v15 and HybridVoting v15. Verification is read-only. DCP keeps its quorum of two, 50% support and organization-controlled timing.
+
+This entry point recognizes one specific historical ballot on the Test6 governor. It verifies the original creation transaction, the current allowlist, and that attempting to execute the old ballot under v15 requires a new proposal. It sends no call to Test6. All other pending binding ballots and fleet checks still apply. The old ballot stays in Test6’s history. A future rollback to a legacy implementation would require a fresh review of historical ballots. Keep new binding proposals coordinated while the four transactions mine. If a transaction is interrupted, allow pending transactions to settle and rerun the same block.
+
+## Who controls releases
+
+The release wallet `0xA6F4D9f44Dd980b7168D829d5f74c2b00a46b2c9` owns the installed Arbitrum Hub and Gnosis Satellite. At the December 10 deployment it still authorized changes to the shared roots on each chain. Each organization’s governor directs that organization’s own Executor.
+
+The Arbitrum Hub has listed Poa’s Executor as its pending owner since March 30, 2026 UTC. The wallet retains owner powers until the nominee accepts. The current Gnosis Satellite has no nominee. Keep the legacy Hub in its existing custody while running the release and route-migration scripts that verify the current owner. The planned successor Hub handoff gives Poa’s Executor sole authority to schedule and cancel upgrades through a two-day timelock after the route migration. A governed Hub would require a Poa decision for its owner-only operations. The Gnosis Satellite, Base relay and external protocols each have their own authority. [Original Arbitrum nomination](https://arbiscan.io/tx/0xb3fadae3d36ba6de0f2e8200f641eb3ac57e382470bad564ac3d7f336c4be6be) · [Handoff procedure](../deploy/PROTOCOL-HANDOFF.md)
+
+To check both installed controllers before or after the Gnosis commands:
+
+```sh
+HUB=0xB72840B343654eAfb2CFf7acC4Fc6b59E6c3CC71
+SATELLITE=0x4Ad70029a9247D369a5bEA92f90840B9ee58eD06
+
+cast call "$HUB" 'owner()(address)' --rpc-url arbitrum
+cast call "$HUB" 'pendingOwner()(address)' --rpc-url arbitrum
+cast call "$SATELLITE" 'owner()(address)' --rpc-url https://gnosis-rpc.publicnode.com
+cast call "$SATELLITE" 'pendingOwner()(address)' --rpc-url https://gnosis-rpc.publicnode.com
+```
 
 ## Preparing a voting upgrade
 
@@ -68,7 +104,7 @@ forge script "$VOTE" --rpc-url "$RPC" --broadcast --slow &&
 forge script "$VOTE" --sig 'verify()' --rpc-url "$RPC"
 ```
 
-For Gnosis, set `VOTE=script/upgrades/ActivateProtocolVoting.s.sol:ActivateVotingGnosis` and `RPC=https://gnosis-rpc.publicnode.com` and use the same three commands. At Gnosis block 49,723,754 DCP's four recovery ballots had executed. Test6 proposal #40 still required a governance disposition under the installed governor. Its approved action replaces Test6's email-join allowlist. Test6 can inspect the signed proposal and rehearse its exact effect with `FOUNDRY_PROFILE=production forge script script/upgrades/ReviewTest6Proposal40.s.sol:ReviewTest6Proposal40 --rpc-url https://gnosis-rpc.publicnode.com`. The script reads its status and stops while it is unresolved. The release does not execute that decision for Test6.
+For a Gnosis cutover that requires every legacy binding ballot to be resolved first, set `VOTE=script/upgrades/ActivateProtocolVoting.s.sol:ActivateVotingGnosis` and `RPC=https://gnosis-rpc.publicnode.com` and use the same three commands. To leave the identified Test6 test ballot unexecuted, use the [Gnosis commands](#finish-the-gnosis-voting-release) above. At Gnosis block 49,723,754 DCP's four recovery ballots had executed. Test6 proposal #40 still required a governance disposition under the installed governor. Its approved action replaces Test6's email-join allowlist. Test6 can inspect the signed proposal and rehearse its exact effect with `FOUNDRY_PROFILE=production forge script script/upgrades/ReviewTest6Proposal40.s.sol:ReviewTest6Proposal40 --rpc-url https://gnosis-rpc.publicnode.com`. The script reads its status and stops while it is unresolved. The release does not execute that decision for Test6.
 
 `activateDependencies()` upgrades only Executor v6 to v7 and MembershipAuthority v1 to v2. `run()`, the default entry point, upgrades DirectDemocracyVoting v14 and then HybridVoting v14 to v15. It checks the installed ParticipationToken v9 or separately activated v10 and exercises the voting assets against the configured electorate. Token issuance changes require their own release. No call writes an organization's quorum, support threshold, membership, or reward policy. The main governor postcondition checks Poa's stored quorum zero / 50% on Arbitrum or DCP's quorum two / 50% on Gnosis.
 
