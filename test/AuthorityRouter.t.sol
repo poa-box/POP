@@ -57,6 +57,10 @@ contract AuthorityRouterTest is Test {
 
         authA = new MockAuthority();
         authB = new MockAuthority();
+        authA.setIdentity(ORG_A, executorA);
+        authB.setIdentity(ORG_B, executorB);
+        hats.mintHat(_topHat(DOMAIN_A), executorA);
+        hats.mintHat(_topHat(DOMAIN_B), executorB);
 
         // Register two orgs + their hats trees (topHatId = domain << 224).
         reg.registerOrg(ORG_A, executorA, bytes("Org Alpha"), bytes32(0));
@@ -193,6 +197,18 @@ contract AuthorityRouterTest is Test {
         router.bindAuthority(ORG_A, DOMAIN_A, address(0));
     }
 
+    function testBindingRequiresCanonicalTitleAndMatchingAuthority() public {
+        hats.setHatWearerStatus(_topHat(DOMAIN_A), executorA, false, false);
+        vm.expectRevert(IAuthorityRouter.TopHatDomainMismatch.selector);
+        vm.prank(executorA);
+        router.bindAuthority(ORG_A, DOMAIN_A, address(authA));
+
+        hats.mintHat(_topHat(DOMAIN_A), executorA);
+        vm.expectRevert(IAuthorityRouter.TopHatDomainMismatch.selector);
+        vm.prank(executorA);
+        router.bindAuthority(ORG_A, DOMAIN_A, address(authB));
+    }
+
     function testBindRevertsForNonExecutor() public {
         vm.expectRevert(IAuthorityRouter.NotOrgExecutor.selector);
         vm.prank(userAlice);
@@ -280,7 +296,8 @@ contract AuthorityRouterTest is Test {
         // Now unbound → passthrough to Hats (holds nothing for this id) → false.
         assertFalse(router.isWearerOfHat(userAlice, id));
 
-        // Rebind to a different authority (rollback/replace path).
+        // Rebind to a replacement authority for the same organization.
+        authB.setIdentity(ORG_A, executorA);
         vm.prank(executorA);
         router.bindAuthority(ORG_A, DOMAIN_A, address(authB));
         authB.setWearer(userAlice, id, true);

@@ -2,13 +2,21 @@
 # migrate-all.sh — run the ENTIRE remaining migration (DP -> POA -> KUBI) unattended.
 # One command. Stops hard, with a plain explanation, the moment anything is not ✅.
 set -euo pipefail
+
+verify_execution() { # transaction hash, proposal id, reviewed JSON batch
+  local executor
+  executor=$(cast call "$HV" 'executor()(address)' --rpc-url "$CHAIN")
+  cast receipt "$1" --rpc-url "$CHAIN" --json | python3 script/accessv2/tools/verify-execution.py \
+    "$HV" "$executor" "$2" "$(cast keccak 'Winner(uint256,uint256,bool,bool,uint64)')" "$(cast keccak 'BatchExecuted(uint256,uint256)')" "$3"
+}
+
 cd "$(dirname "$0")/../../.."   # repo root, wherever invoked from
+. script/accessv2/tools/governor-schedule.sh
 
 if [ -f .env ]; then set -a; . ./.env; set +a; fi
 KEY="${PRIVATE_KEY:-${DEPLOYER_PRIVATE_KEY:-}}"
 [ -n "$KEY" ] || { echo "STOP: no PRIVATE_KEY / DEPLOYER_PRIVATE_KEY in .env"; exit 1; }
 SENDER=0xA6F4D9f44Dd980b7168D829d5f74c2b00a46b2c9
-WINNER_TOPIC=$(cast keccak "Winner(uint256,uint256,bool,bool,uint64)")
 
 org_cfg() { # sets CHAIN FORK HV GAS ORGFILE SIMNAME for $1
   case "$1" in
@@ -19,51 +27,33 @@ org_cfg() { # sets CHAIN FORK HV GAS ORGFILE SIMNAME for $1
   esac
 }
 
-verify_winner() { # $1 tx  $2 chain — succeeds iff Winner(valid=true, executed=true) and no swallow
-  cast receipt "$1" --rpc-url "$2" --json | python3 -c "
-import json,sys
-r=json.load(sys.stdin)
-if r['status']!='0x1':
-    print('   STOP: announce tx reverted (likely voting window still open) — rerun this script; it resumes safely'); sys.exit(1)
-for l in r['logs']:
-    if l['topics'][0]=='$WINNER_TOPIC':
-        d=bytes.fromhex(l['data'][2:])
-        valid=int.from_bytes(d[0:32],'big')==1; executed=int.from_bytes(d[32:64],'big')==1
-        if valid and executed: print('   ✅ EXECUTED'); sys.exit(0)
-        if not valid: print('   STOP: proposal INVALID (quorum not met — for KUBI: the second voter did not vote in time). Proposal is burned; rerun this script to create a fresh one.'); sys.exit(1)
-        print('   STOP: batch swallowed (executed=false). Do not proceed — send this output to Claude.'); sys.exit(1)
-print('   STOP: no Winner event found — send this output to Claude.'); sys.exit(1)"
-}
-
 run_one() { # $1 org  $2 kind  $3 index  $4 minutes
   org_cfg "$1"
   local JSON="script/accessv2/out/${ORGFILE}.$2.$3.json"
   [ -f "$JSON" ] || { echo "STOP: $JSON missing"; exit 1; }
-  echo "══ [$1] $2.$3 (window $4m, gas $GAS)"
+  local minutes
+  minutes=$(migration_vote_minutes "$CHAIN" "$HV" "$4" "${MINUTES:-}")
+  echo "══ [$1] $2.$3 (window ${minutes}m, gas $GAS)"
   local OUT ID
-  OUT=$(ORG=$1 KIND=$2 INDEX=$3 MINUTES=$4 FOUNDRY_PROFILE=production forge script \
+  local BEFORE
+  BEFORE=$(cast block-number --rpc-url "$CHAIN")
+  OUT=$(ORG=$1 KIND=$2 INDEX=$3 MINUTES=$minutes FOUNDRY_PROFILE=production forge script \
         script/accessv2/MigrateOrgToAuthority.s.sol:CreateMigrationProposal \
         --rpc-url $CHAIN --broadcast --slow --sender $SENDER 2>&1) || true
-  ID=$(echo "$OUT" | grep -oE "CREATED proposal #[0-9]+" | grep -oE "[0-9]+$" || true)
+  ID=$(echo "$OUT" | python3 script/accessv2/tools/verify-execution.py --created-id "$CHAIN" "$HV" "$SENDER" "$BEFORE")
   [ -n "$ID" ] || { echo "$OUT" | tail -12; echo "STOP: create failed"; exit 1; }
   echo "   proposal #$ID created"
   ORG=$1 ID=$ID FOUNDRY_PROFILE=production forge script \
     script/accessv2/MigrateOrgToAuthority.s.sol:VoteMigrationProposal \
     --rpc-url $CHAIN --broadcast --slow --sender $SENDER >/dev/null 2>&1 || { echo "STOP: vote failed"; exit 1; }
   echo "   voted ✓"
-  if [ "$1" = "KUBI" ]; then
-    echo ""
-    echo "   🔔🔔 KUBI: SECOND VOTER MUST VOTE ON PROPOSAL #$ID WITHIN $4 MINUTES (frontend) 🔔🔔"
-    echo ""
-  fi
-  local W=$(( $4 * 60 + 60 ))
-  echo "   waiting ${W}s..."
-  sleep $W
+  echo "Have eligible voters meet the organization's configured quorum and support threshold on #$ID within its ${minutes}-minute vote."
+  wait_for_migration_execution "$CHAIN" "$HV" "$ID"
   local TX
   TX=$(cast send $HV 'announceWinner(uint256)' $ID --gas-limit $GAS --rpc-url $CHAIN \
        --private-key "$KEY" --json | python3 -c "import json,sys; print(json.load(sys.stdin)['transactionHash'])")
   echo "   announced: $TX"
-  verify_winner "$TX" "$CHAIN"
+  verify_execution "$TX" "$ID" "$JSON"
 }
 
 regen() { # $1 org
@@ -117,17 +107,6 @@ do_org() { # $1 org  $2 SpecName  $3 minutes
   echo "════════════ ✅ $1 MIGRATED ════════════"
 }
 
-# KUBI housekeeping: settle the three stale proposals first (tolerates already-settled).
-kubi_settle() {
-  org_cfg KUBI
-  for id in 21 22 23; do
-    local TX
-    TX=$(cast send $HV 'announceWinner(uint256)' $id --gas-limit 3000000 --rpc-url $CHAIN \
-         --private-key "$KEY" --json 2>/dev/null | python3 -c "import json,sys; print(json.load(sys.stdin).get('transactionHash','none'))" 2>/dev/null || echo none)
-    echo "── KUBI settle #$id: ${TX}"
-  done
-}
-
 ORGS="${ORGS:-DP POA}"   # default: DP + POA. For KUBI later: ORGS=KUBI bash script/accessv2/tools/migrate-all.sh
 for O in $ORGS; do
   case "$O" in
@@ -135,10 +114,9 @@ for O in $ORGS; do
     POA)  do_org POA "Poa"           15 ;;
     KUBI)
       echo ""
-      echo "🔔 KUBI: 6 proposals, 30-minute windows each. If their quorum is now 2,"
+      echo "🔔 KUBI: vote windows are at least 30 minutes. If their quorum is now 2,"
       echo "   the second voter must vote on EVERY proposal — watch for the 🔔 lines."
       echo ""
-      kubi_settle
       do_org KUBI "KUBI" 30 ;;
   esac
 done

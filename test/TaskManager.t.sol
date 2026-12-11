@@ -18,6 +18,9 @@ import {MockHats} from "./mocks/MockHats.sol";
 
 /*────────────────── Mock Contracts ──────────────────*/
 contract MockToken is Test, IERC20 {
+    function issuanceLimits() external pure returns (uint256, uint256, uint256) {
+        return (type(uint256).max, type(uint256).max, 0);
+    }
     string public constant name = "PT";
     string public constant symbol = "PT";
     uint8 public constant decimals = 18;
@@ -216,6 +219,18 @@ contract MockToken is Test, IERC20 {
                         bountyCaps: bountyCaps
                     })
                 );
+                for (uint256 i; i < bountyTokens.length; ++i) {
+                    if (bountyTokens[i].code.length == 0) continue;
+                    (,, uint256 allocated) = tm.projectBountyFunding(id, bountyTokens[i]);
+                    uint256 available = IERC20(bountyTokens[i]).balanceOf(address(tm)) - allocated;
+                    uint256 amount = available < bountyCaps[i] ? available : bountyCaps[i];
+                    if (amount != 0) _allocate(id, bountyTokens[i], amount);
+                }
+            }
+
+            function _allocate(bytes32 pid, address bounty, uint256 amount) internal {
+                vm.prank(executor);
+                tm.setProjectBountyFunding(pid, bounty, amount);
             }
 
             function setUpBase() internal {
@@ -238,7 +253,7 @@ contract MockToken is Test, IERC20 {
                 moduleAuthority = new MockModuleAuthority(address(hats), executor);
                 vm.prank(executor);
                 tm.setMembershipAuthority(address(moduleAuthority));
-                moduleAuthority.setMask(CREATOR_HAT, bytes32(0), TaskPerm.CREATE);
+                moduleAuthority.setMask(CREATOR_HAT, bytes32(0), TaskPerm.CREATE | TaskPerm.BUDGET);
 
                 vm.prank(executor);
                 moduleAuthority.setMask(PM_HAT, bytes32(0), TaskPerm.CREATE | TaskPerm.REVIEW | TaskPerm.ASSIGN);
@@ -832,6 +847,7 @@ contract MockToken is Test, IERC20 {
                 // Assign new hat to an address
                 address newCreator = makeAddr("newCreator");
                 setHat(newCreator, NEW_HAT);
+                moduleAuthority.setMask(NEW_HAT, bytes32(0), TaskPerm.BUDGET);
 
                 // Test that new hat can create projects
                 vm.prank(newCreator);
@@ -1251,7 +1267,7 @@ contract MockToken is Test, IERC20 {
                 assertEq(spent, 1 ether, "Project spent should only reflect completed task");
 
                 // Deletion should succeed because cap (3 ether) >= spent (1 ether)
-                vm.prank(creator1);
+                vm.prank(executor);
                 tm.deleteProject(TO_DELETE_ID);
 
                 // Verify project no longer exists by trying to get info
@@ -1276,12 +1292,12 @@ contract MockToken is Test, IERC20 {
                     })
                 );
 
-                // Add tasks, verify we can still delete with non-zero spent
+                // Preserve every open obligation even if the project has an unlimited share cap.
                 vm.prank(creator1);
                 tm.createTask(3 ether, bytes("unlimited_task"), bytes32(0), ZERO_CAP_ID, address(0), 0, false, 0, 0);
 
-                // Delete should succeed with zero cap, non-zero spent
-                vm.prank(creator1);
+                vm.expectRevert(TaskManager.BountyAccountingPending.selector);
+                vm.prank(executor);
                 tm.deleteProject(ZERO_CAP_ID);
             }
 
@@ -1321,6 +1337,7 @@ contract MockToken is Test, IERC20 {
                 // Assign the new hat to a user
                 address testCreator = makeAddr("testCreator");
                 setHat(testCreator, TEST_HAT);
+                moduleAuthority.setMask(TEST_HAT, bytes32(0), TaskPerm.BUDGET);
 
                 // Verify the new hat works for creating projects
                 vm.prank(testCreator);
@@ -2216,7 +2233,7 @@ contract MockToken is Test, IERC20 {
                 console.log("Gas used for createTask:", gasCreate);
                 console.log("Gas used for assignTask:", gasAssign);
                 console.log("Total gas for separate operations:", gasTotal);
-                console.log("Gas savings:", gasTotal - gasUsed);
+                console.logInt(int256(gasTotal) - int256(gasUsed));
             }
 
             function test_CreateAndAssignTaskMultipleUsers() public {
@@ -3869,7 +3886,12 @@ contract MockToken is Test, IERC20 {
                 vm.prank(member1);
                 tm.createTask(1, bytes("before-delete"), bytes32(0), pid, address(0), 0, false, 0, 0);
 
-                // Delete the project
+                // Active tasks protect the project until their budgets settle.
+                vm.prank(creator1);
+                vm.expectRevert(TaskManager.BountyAccountingPending.selector);
+                tm.deleteProject(pid);
+                vm.prank(executor);
+                tm.cancelTask(0);
                 vm.prank(creator1);
                 tm.deleteProject(pid);
 
@@ -3938,6 +3960,44 @@ contract MockToken is Test, IERC20 {
                 // Fund the bounty tokens to the TaskManager (simulating treasury)
                 bountyToken1.mint(address(tm), 1000 ether);
                 bountyToken2.mint(address(tm), 1000 ether);
+                _allocate(BOUNTY_PROJECT_ID, address(bountyToken1), 700 ether);
+                _allocate(DUAL_BOUNTY_PROJECT_ID, address(bountyToken1), 300 ether);
+                _allocate(DUAL_BOUNTY_PROJECT_ID, address(bountyToken2), 1000 ether);
+            }
+
+            function test_OnlyFundedBountiesCanBeReservedAcrossProjects() public {
+                vm.prank(creator1);
+                tm.createTask(
+                    1, bytes("Funded"), bytes32(0), BOUNTY_PROJECT_ID, address(bountyToken1), 700 ether, false, 0, 0
+                );
+                (uint256 reserved, bool ready) = tm.bountyReserves(address(bountyToken1));
+                assertTrue(ready);
+                assertEq(reserved, 700 ether);
+                vm.expectRevert(BudgetLib.BudgetExceeded.selector);
+                vm.prank(creator1);
+                tm.createTask(
+                    1,
+                    bytes("Over budget"),
+                    bytes32(0),
+                    DUAL_BOUNTY_PROJECT_ID,
+                    address(bountyToken1),
+                    301 ether,
+                    false,
+                    0,
+                    0
+                );
+            }
+
+            function test_UnfundedProjectRequiresSeparateBudgetApproval() public {
+                moduleAuthority.setMask(CREATOR_HAT, bytes32(0), TaskPerm.CREATE);
+                bytes32 id = _createDefaultProject("Unfunded", 0);
+                vm.expectRevert(TaskManager.BudgetApprovalRequired.selector);
+                vm.prank(creator1);
+                tm.createTask(1, bytes("Task"), bytes32(0), id, address(0), 0, false, 0, 0);
+                vm.prank(executor);
+                tm.setConfig(TaskManager.ConfigKey.PROJECT_CAP, abi.encode(id, uint256(1 ether)));
+                vm.prank(creator1);
+                tm.createTask(1, bytes("Task"), bytes32(0), id, address(0), 0, false, 0, 0);
             }
 
             function test_CreateTaskWithBounty() public {
@@ -4583,7 +4643,8 @@ contract MockToken is Test, IERC20 {
             function test_BountyTokenTransferFailure() public {
                 // Create a mock token that fails on transfer
                 MockERC20 failingToken = new MockERC20();
-                // Don't mint any tokens to TaskManager, so transfer will fail
+                failingToken.mint(address(tm), 1 ether);
+                vm.mockCall(address(failingToken), abi.encodeWithSelector(IERC20.transfer.selector), abi.encode(false));
 
                 // Enable budget for failingToken on BOUNTY_PROJECT_ID
                 vm.prank(executor);
@@ -4592,6 +4653,7 @@ contract MockToken is Test, IERC20 {
                     abi.encode(BOUNTY_PROJECT_ID, address(failingToken), type(uint128).max)
                 );
 
+                _allocate(BOUNTY_PROJECT_ID, address(failingToken), 1 ether);
                 // Create task with failing bounty token
                 vm.prank(creator1);
                 tm.createTask(
@@ -4671,6 +4733,10 @@ contract MockToken is Test, IERC20 {
                 bountyToken1.mint(address(tm), 1000 ether);
                 bountyToken2.mint(address(tm), 1000 ether);
                 bountyToken3.mint(address(tm), 1000 ether);
+                _allocate(BUDGET_PROJECT_ID, address(bountyToken1), 500 ether);
+                _allocate(MULTI_TOKEN_PROJECT_ID, address(bountyToken1), 500 ether);
+                _allocate(MULTI_TOKEN_PROJECT_ID, address(bountyToken2), 995 ether);
+                _allocate(MULTI_TOKEN_PROJECT_ID, address(bountyToken3), 1000 ether);
             }
 
             function test_SetBountyCapBasic() public {
@@ -5186,6 +5252,7 @@ contract MockToken is Test, IERC20 {
                 );
                 vm.stopPrank();
 
+                _allocate(BUDGET_PROJECT_ID, address(bountyToken2), 5 ether);
                 // Create task with token1
                 vm.prank(creator1);
                 tm.createTask(
@@ -5866,6 +5933,7 @@ contract MockToken is Test, IERC20 {
                 );
                 vm.stopPrank();
 
+                _allocate(BUDGET_PROJECT_ID, address(bountyToken2), 5 ether);
                 // Create task with token1
                 vm.prank(creator1);
                 tm.createTask(
@@ -6543,6 +6611,14 @@ contract MockToken is Test, IERC20 {
 
                 vm.prank(deployer);
                 bytes32[] memory projectIds = tm.bootstrapProjectsAndTasks(projects, tasks);
+                vm.expectRevert(BudgetLib.BudgetExceeded.selector);
+                vm.prank(member1);
+                tm.claimTask(0);
+                bountyToken.mint(address(tm), 5 ether);
+                vm.prank(executor);
+                tm.setProjectBountyFunding(projectIds[0], address(bountyToken), 5 ether);
+                vm.prank(member1);
+                tm.claimTask(0);
 
                 // Verify bounty info stored
                 bytes memory result = lens.getStorage(
@@ -6841,7 +6917,7 @@ contract MockToken is Test, IERC20 {
                 assertEq(token.balanceOf(reviewer), 1 ether);
             }
 
-            function test_PMCanAlwaysReviewOwnTask() public {
+            function test_PMRequiresIndependentReviewer() public {
                 vm.prank(executor);
                 tm.setConfig(TaskManager.ConfigKey.PROJECT_MANAGER, abi.encode(projectId, pm1, true));
 
@@ -6855,8 +6931,10 @@ contract MockToken is Test, IERC20 {
                 vm.prank(pm1);
                 tm.submitTask(0, keccak256("pm_work"));
 
-                // PM bypasses self-review check
+                vm.expectRevert(TaskManager.SelfReviewNotAllowed.selector);
                 vm.prank(pm1);
+                tm.completeTask(0);
+                vm.prank(reviewer);
                 tm.completeTask(0);
 
                 assertEq(token.balanceOf(pm1), 1 ether);
@@ -7049,6 +7127,7 @@ contract MockToken is Test, IERC20 {
                 vm.prank(executor);
                 tm.setConfig(TaskManager.ConfigKey.BOUNTY_CAP, abi.encode(pid, address(bountyToken), 3 ether));
 
+                _allocate(pid, address(bountyToken), 3 ether);
                 // Now it should work
                 vm.prank(creator1);
                 tm.createTask(1 ether, bytes("task1"), bytes32(0), pid, address(bountyToken), 2 ether, false, 0, 0);
@@ -7062,6 +7141,7 @@ contract MockToken is Test, IERC20 {
                 vm.prank(executor);
                 tm.setConfig(TaskManager.ConfigKey.BOUNTY_CAP, abi.encode(pid, address(bountyToken), type(uint128).max));
 
+                _allocate(pid, address(bountyToken), 1000 ether);
                 // Can create arbitrarily large bounty tasks
                 vm.prank(creator1);
                 tm.createTask(1 ether, bytes("task1"), bytes32(0), pid, address(bountyToken), 100 ether, false, 0, 0);
@@ -10056,13 +10136,12 @@ contract MockToken is Test, IERC20 {
 
             /*──────── org-level interactions ───────*/
 
-            function test_ClaimerCanReleaseAfterProjectDeleted() public {
-                // deleteProject has no live-task guard, so a claimer can be left holding a task
-                // whose project is gone — the trapped-claimer case route A must survive.
+            function test_LiveClaimProtectsProjectFromDeletion() public {
                 uint256 id = _mkTask(0, WINDOW);
                 vm.prank(member1);
                 tm.claimTask(id);
-                vm.prank(creator1);
+                vm.prank(executor);
+                vm.expectRevert(TaskManager.BountyAccountingPending.selector);
                 tm.deleteProject(UC_ID);
 
                 vm.prank(member1);

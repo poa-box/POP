@@ -38,7 +38,7 @@ import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.
  *      orgRegistry, paymasterHub, admin=Hudson)) — §6 step-0 item 6: ZERO bindings at birth (pure
  *      passthrough to real Hats). CREATE3-deployed at the same address on both chains for a stable
  *      downstream reference (per-org cutover binds through it).
- *   4. upgradeBeacon("PaymasterHub", pmV20Impl, "v20") — the hub impl that CARRIES setHats + the
+ *   4. Verify the migrated PaymasterHub implementation. It carries setHats and the
  *      type-keyed global rulebook (the live hub is still v19: getGlobalRuleCount reverts, no setHats
  *      wiring). Beacon upgrade is storage-preserving; asserted below on a live funded org.
  *   5. setHats(router) — §6 step 0.5, the one-time per-chain hub repoint (poaManager-gated, routed
@@ -209,7 +209,7 @@ abstract contract AccessV2RegisterBase is Script {
     ///      calls the deploying path: a missing artifact must fail with THIS message, not with the
     ///      DD owner-gate revert from an unpranked deploy in forge's simulation (the exact foot-gun
     ///      hit when Step1 is run without --broadcast: a dry-run prints success and deploys nothing).
-    function _requireImpls()
+    function _requireImpls(address reviewedPaymaster)
         internal
         view
         returns (address maImpl, address routerImpl, address pmImpl, address orgRegImpl)
@@ -217,7 +217,7 @@ abstract contract AccessV2RegisterBase is Script {
         DeterministicDeployer dd = DeterministicDeployer(DD);
         maImpl = dd.computeAddress(dd.computeSalt("MembershipAuthority", MA_VERSION));
         routerImpl = dd.computeAddress(dd.computeSalt("AuthorityRouter", ROUTER_VERSION));
-        pmImpl = dd.computeAddress(dd.computeSalt("PaymasterHub", PM_VERSION));
+        pmImpl = reviewedPaymaster;
         orgRegImpl = dd.computeAddress(dd.computeSalt("OrgRegistry", ORG_REGISTRY_VERSION));
         require(
             maImpl.code.length > 0 && routerImpl.code.length > 0 && pmImpl.code.length > 0
@@ -226,10 +226,15 @@ abstract contract AccessV2RegisterBase is Script {
         );
     }
 
-    function _deployImpls() internal returns (address maImpl, address routerImpl, address pmImpl, address orgRegImpl) {
+    function _deployImpls(bool stageHistoricalPaymaster)
+        internal
+        returns (address maImpl, address routerImpl, address pmImpl, address orgRegImpl)
+    {
         maImpl = _ddDeploy("MembershipAuthority", MA_VERSION, type(MembershipAuthority).creationCode);
         routerImpl = _ddDeploy("AuthorityRouter", ROUTER_VERSION, type(AuthorityRouter).creationCode);
-        pmImpl = _ddDeploy("PaymasterHub", PM_VERSION, type(PaymasterHub).creationCode);
+        if (stageHistoricalPaymaster) {
+            pmImpl = _ddDeploy("PaymasterHub", PM_VERSION, type(PaymasterHub).creationCode);
+        }
         orgRegImpl = _ddDeploy("OrgRegistry", ORG_REGISTRY_VERSION, type(OrgRegistry).creationCode);
         require(pmImpl.code.length <= 24576, "PaymasterHub v20 impl exceeds EIP-170");
         require(orgRegImpl.code.length <= 24576, "OrgRegistry v2 impl exceeds EIP-170");
@@ -261,6 +266,25 @@ abstract contract AccessV2RegisterBase is Script {
         return abi.encodeWithSignature("setHats(address)", router);
     }
 
+    function _requireActivatedPaymaster(address proxy, address manager, address expectedImpl) internal view {
+        address beacon = _beacon(manager, PAYMASTER_HUB_ID);
+        (bool ok, bytes memory result) = beacon.staticcall(abi.encodeWithSignature("implementation()"));
+        require(
+            ok && result.length == 32 && abi.decode(result, (address)) == expectedImpl, "Migrate PaymasterHub first"
+        );
+        (ok, result) = proxy.staticcall(abi.encodeWithSignature("getLiquidity()"));
+        require(ok && result.length == 128, "Activate PaymasterHub first");
+        (bool active, uint256 orgClaims, uint256 fundClaims, uint256 deposit) =
+            abi.decode(result, (bool, uint256, uint256, uint256));
+        require(active && deposit >= orgClaims + fundClaims, "Activate and back PaymasterHub first");
+    }
+
+    function _paymasterImplementation(address manager) internal view returns (address implementation) {
+        address beacon = _beacon(manager, PAYMASTER_HUB_ID);
+        (bool ok, bytes memory result) = beacon.staticcall(abi.encodeWithSignature("implementation()"));
+        if (ok && result.length == 32) implementation = abi.decode(result, (address));
+    }
+
     /// @dev The full Gnosis register+wire batch (Satellite-local). Caller must be the Satellite owner.
     ///      The OrgRegistry beacon upgrade MUST precede its repoint — `setHats` ships in v2.
     function _registerAndWireGnosis(address maImpl, address routerImpl, address pmImpl, address orgRegImpl)
@@ -272,7 +296,9 @@ abstract contract AccessV2RegisterBase is Script {
         sat.addContractType("AuthorityRouter", routerImpl);
         sat.addContractType("CutoverVerifier", _deployCutoverVerifier(GNOSIS_ORG_REGISTRY, GNOSIS_PAYMASTER));
         routerProxy = _deployRouterSingleton(routerImpl, GNOSIS_ORG_REGISTRY, GNOSIS_PAYMASTER);
-        sat.upgradeBeaconDirect("PaymasterHub", pmImpl, PM_VERSION);
+        if (_paymasterImplementation(GNOSIS_POA_MANAGER) != pmImpl) {
+            sat.upgradeBeaconDirect("PaymasterHub", pmImpl, PM_VERSION);
+        }
         sat.adminCall(GNOSIS_PAYMASTER, _setHatsCalldata(routerProxy));
         sat.upgradeBeaconDirect("OrgRegistry", orgRegImpl, ORG_REGISTRY_VERSION);
         sat.adminCall(GNOSIS_ORG_REGISTRY, _setHatsCalldata(routerProxy));
@@ -288,7 +314,9 @@ abstract contract AccessV2RegisterBase is Script {
         hub.addContractType("AuthorityRouter", routerImpl);
         hub.addContractType("CutoverVerifier", _deployCutoverVerifier(ARB_ORG_REGISTRY, ARB_PAYMASTER));
         routerProxy = _deployRouterSingleton(routerImpl, ARB_ORG_REGISTRY, ARB_PAYMASTER);
-        hub.upgradeBeaconLocal("PaymasterHub", pmImpl, PM_VERSION);
+        if (_paymasterImplementation(ARB_POA_MANAGER) != pmImpl) {
+            hub.upgradeBeaconLocal("PaymasterHub", pmImpl, PM_VERSION);
+        }
         hub.adminCall(ARB_PAYMASTER, _setHatsCalldata(routerProxy));
         hub.upgradeBeaconLocal("OrgRegistry", orgRegImpl, ORG_REGISTRY_VERSION);
         hub.adminCall(ARB_ORG_REGISTRY, _setHatsCalldata(routerProxy));
@@ -316,7 +344,7 @@ abstract contract AccessV2RegisterBase is Script {
         );
         require(
             IPoaManagerView(poaManager).getCurrentImplementationById(PAYMASTER_HUB_ID) == pmImpl,
-            "PaymasterHub beacon not upgraded to v20"
+            "PaymasterHub beacon implementation mismatch"
         );
 
         // CutoverVerifier registered at its deterministic address, pinning THIS chain's deps.
@@ -401,17 +429,13 @@ abstract contract AccessV2RegisterBase is Script {
 contract Step1_DeployImplsGnosis is AccessV2RegisterBase {
     function run() public {
         uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
-        console.log("\n=== Step 1 (Gnosis): DD-deploy MA + AuthorityRouter + PaymasterHub v20 + OrgRegistry v2 ===");
+        console.log("\n=== Step 1 (Gnosis): DD-deploy MA + AuthorityRouter + OrgRegistry v2 ===");
         vm.startBroadcast(key);
-        (address ma, address router, address pm, address orgReg) = _deployImpls();
+        (address ma, address router,, address orgReg) = _deployImpls(false);
         vm.stopBroadcast();
-        require(
-            ma.code.length > 0 && router.code.length > 0 && pm.code.length > 0 && orgReg.code.length > 0,
-            "an impl has no code"
-        );
+        require(ma.code.length > 0 && router.code.length > 0 && orgReg.code.length > 0, "an impl has no code");
         console.log("  MembershipAuthority impl:", ma);
         console.log("  AuthorityRouter impl:    ", router);
-        console.log("  PaymasterHub v20 impl:   ", pm);
         console.log("  OrgRegistry v2 impl:     ", orgReg);
     }
 }
@@ -421,7 +445,9 @@ contract Step2_RegisterAndWireGnosis is AccessV2RegisterBase {
         uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
         require(ISatelliteAdmin(GNOSIS_SATELLITE).owner() == vm.addr(key), "signer must own the Satellite");
         require(_beacon(GNOSIS_POA_MANAGER, MEMBERSHIP_AUTHORITY_ID) == address(0), "MA already registered on Gnosis");
-        (address ma, address router, address pm, address orgReg) = _requireImpls();
+        (address ma, address router, address pm, address orgReg) =
+            _requireImpls(vm.envAddress("PAYMASTER_MIGRATED_IMPLEMENTATION"));
+        _requireActivatedPaymaster(GNOSIS_PAYMASTER, GNOSIS_POA_MANAGER, pm);
         vm.startBroadcast(key);
         address routerProxy = _registerAndWireGnosis(ma, router, pm, orgReg);
         vm.stopBroadcast();
@@ -437,17 +463,13 @@ contract Step2_RegisterAndWireGnosis is AccessV2RegisterBase {
 contract Step1b_DeployImplsArbitrum is AccessV2RegisterBase {
     function run() public {
         uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
-        console.log("\n=== Step 1b (Arbitrum): DD-deploy MA + AuthorityRouter + PaymasterHub v20 + OrgRegistry v2 ===");
+        console.log("\n=== Step 1b (Arbitrum): DD-deploy MA + AuthorityRouter + OrgRegistry v2 ===");
         vm.startBroadcast(key);
-        (address ma, address router, address pm, address orgReg) = _deployImpls();
+        (address ma, address router,, address orgReg) = _deployImpls(false);
         vm.stopBroadcast();
-        require(
-            ma.code.length > 0 && router.code.length > 0 && pm.code.length > 0 && orgReg.code.length > 0,
-            "an impl has no code"
-        );
+        require(ma.code.length > 0 && router.code.length > 0 && orgReg.code.length > 0, "an impl has no code");
         console.log("  MembershipAuthority impl:", ma);
         console.log("  AuthorityRouter impl:    ", router);
-        console.log("  PaymasterHub v20 impl:   ", pm);
         console.log("  OrgRegistry v2 impl:     ", orgReg);
     }
 }
@@ -457,12 +479,9 @@ contract Step2b_RegisterAndWireArbitrum is AccessV2RegisterBase {
         uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
         require(IHubAdmin(ARB_HUB).owner() == vm.addr(key), "signer must own the Hub");
         require(_beacon(ARB_POA_MANAGER, MEMBERSHIP_AUTHORITY_ID) == address(0), "MA already registered on Arbitrum");
-        (address ma, address router, address pm, address orgReg) = _requireImpls();
-        require(
-            ma.code.length > 0 && router.code.length > 0 && pm.code.length > 0 && orgReg.code.length > 0,
-            "run Step1b first (impl missing)"
-        );
-
+        (address ma, address router, address pm, address orgReg) =
+            _requireImpls(vm.envAddress("PAYMASTER_MIGRATED_IMPLEMENTATION"));
+        _requireActivatedPaymaster(ARB_PAYMASTER, ARB_POA_MANAGER, pm);
         vm.startBroadcast(key);
         address routerProxy = _registerAndWireArbitrum(ma, router, pm, orgReg);
         vm.stopBroadcast();
@@ -505,7 +524,7 @@ contract SimGnosis is AccessV2RegisterBase {
         _assertOrgMetaResolves(GNOSIS_ORG_REGISTRY, TEST6_ORG_ID, HUDSON, "Test6");
 
         vm.startPrank(HUDSON);
-        (address ma, address router, address pm, address orgReg) = _deployImpls();
+        (address ma, address router, address pm, address orgReg) = _deployImpls(true);
         address routerProxy = _registerAndWireGnosis(ma, router, pm, orgReg);
         vm.stopPrank();
 
@@ -552,7 +571,7 @@ contract SimArbitrum is AccessV2RegisterBase {
         _assertOrgMetaResolves(ARB_ORG_REGISTRY, POA_ORG_ID, HUDSON, "Poa");
 
         vm.startPrank(HUDSON);
-        (address ma, address router, address pm, address orgReg) = _deployImpls();
+        (address ma, address router, address pm, address orgReg) = _deployImpls(true);
         address routerProxy = _registerAndWireArbitrum(ma, router, pm, orgReg);
         vm.stopPrank();
 

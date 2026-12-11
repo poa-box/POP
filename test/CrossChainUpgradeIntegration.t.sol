@@ -2,6 +2,8 @@
 pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
+import {RemoteCommand} from "../src/crosschain/RemoteCommand.sol";
+import {ReviewedHubFixture} from "./mocks/ReviewedHubFixture.sol";
 import "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
 import "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
 import {SwitchableBeacon} from "../src/SwitchableBeacon.sol";
@@ -17,7 +19,7 @@ import {MockMailbox} from "./mocks/MockMailbox.sol";
 contract CrossChainUpgradeIntegrationTest is Test {
     // Home chain (domain 1)
     PoaManager homePm;
-    PoaManagerHub hub;
+    ReviewedHubFixture hub;
     MockMailbox mailbox;
 
     // Satellite 1 (domain 2)
@@ -43,7 +45,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
 
         // ── Home Chain ──
         homePm = _deployPoaManager();
-        hub = new PoaManagerHub(address(homePm), address(mailbox));
+        hub = new ReviewedHubFixture(address(homePm), address(mailbox));
         homePm.transferOwnership(address(hub));
 
         // ── Satellite 1 ──
@@ -84,7 +86,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
     // ══════════════════════════════════════════════════════════
 
     function testCrossChainUpgradePropagatesToAllSatellites() public {
-        hub.upgradeBeaconCrossChain("TestType", address(implV2), "v2");
+        hub.fixtureUpgrade("TestType", address(implV2), "v2");
 
         bytes32 typeId = keccak256(bytes("TestType"));
 
@@ -115,7 +117,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
         assertEq(sat1SB.implementation(), address(implV1));
 
         // Upgrade cross-chain
-        hub.upgradeBeaconCrossChain("TestType", address(implV2), "v2");
+        hub.fixtureUpgrade("TestType", address(implV2), "v2");
 
         // Both should now return V2
         assertEq(homeSB.implementation(), address(implV2), "Home SwitchableBeacon should follow to V2");
@@ -137,7 +139,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
         assertEq(sat1SB.implementation(), address(implV1));
 
         // Upgrade cross-chain to V2
-        hub.upgradeBeaconCrossChain("TestType", address(implV2), "v2");
+        hub.fixtureUpgrade("TestType", address(implV2), "v2");
 
         // Static beacon should still return V1
         assertEq(sat1SB.implementation(), address(implV1), "Static SwitchableBeacon should ignore upgrade");
@@ -151,14 +153,14 @@ contract CrossChainUpgradeIntegrationTest is Test {
         bytes32 typeId = keccak256(bytes("TestType"));
 
         // V1 → V2
-        hub.upgradeBeaconCrossChain("TestType", address(implV2), "v2");
+        hub.fixtureUpgrade("TestType", address(implV2), "v2");
 
         assertEq(homePm.getCurrentImplementationById(typeId), address(implV2));
         assertEq(sat1Pm.getCurrentImplementationById(typeId), address(implV2));
         assertEq(sat2Pm.getCurrentImplementationById(typeId), address(implV2));
 
         // V2 → V3
-        hub.upgradeBeaconCrossChain("TestType", address(implV3), "v3");
+        hub.fixtureUpgrade("TestType", address(implV3), "v3");
 
         assertEq(homePm.getCurrentImplementationById(typeId), address(implV3), "Home should be V3");
         assertEq(sat1Pm.getCurrentImplementationById(typeId), address(implV3), "Sat1 should be V3");
@@ -186,7 +188,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
     function testAddContractTypeCrossChain() public {
         IntegrationImplV1 newTypeImpl = new IntegrationImplV1();
 
-        hub.addContractTypeCrossChain("NewModule", address(newTypeImpl));
+        hub.fixtureAdd("NewModule", address(newTypeImpl));
 
         bytes32 typeId = keccak256(bytes("NewModule"));
         assertEq(homePm.getCurrentImplementationById(typeId), address(newTypeImpl), "Home should have NewModule");
@@ -212,7 +214,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
         assertEq(proxyV1.version(), 1);
 
         // Cross-chain upgrade to V2
-        hub.upgradeBeaconCrossChain("TestType", address(implV2), "v2");
+        hub.fixtureUpgrade("TestType", address(implV2), "v2");
 
         // Same proxy now uses V2
         IntegrationImplV2 proxyV2 = IntegrationImplV2(address(proxy));
@@ -227,7 +229,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
         // Remove satellite 2 (index 1 in hub's satellite array)
         hub.removeSatellite(1);
 
-        hub.upgradeBeaconCrossChain("TestType", address(implV2), "v2");
+        hub.fixtureUpgrade("TestType", address(implV2), "v2");
 
         bytes32 typeId = keccak256(bytes("TestType"));
         assertEq(homePm.getCurrentImplementationById(typeId), address(implV2), "Home should be V2");
@@ -265,7 +267,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
         hub.registerSatellite(4, address(satellite3));
 
         // Now upgrade — all 3 satellites should get it
-        hub.upgradeBeaconCrossChain("TestType", address(implV2), "v2");
+        hub.fixtureUpgrade("TestType", address(implV2), "v2");
 
         bytes32 typeId = keccak256(bytes("TestType"));
         assertEq(sat1Pm.getCurrentImplementationById(typeId), address(implV2), "Sat1 should be V2");
@@ -287,7 +289,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
         satellite2.addContractType("TypeB", address(implA));
 
         // Upgrade only TestType
-        hub.upgradeBeaconCrossChain("TestType", address(implV2), "v2");
+        hub.fixtureUpgrade("TestType", address(implV2), "v2");
 
         bytes32 testTypeId = keccak256(bytes("TestType"));
         bytes32 typeBId = keccak256(bytes("TypeB"));
@@ -301,7 +303,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
         assertEq(sat1Pm.getCurrentImplementationById(typeBId), address(implA), "TypeB should be unchanged on sat1");
 
         // Now upgrade TypeB independently
-        hub.upgradeBeaconCrossChain("TypeB", address(implB), "v2");
+        hub.fixtureUpgrade("TypeB", address(implB), "v2");
         assertEq(homePm.getCurrentImplementationById(typeBId), address(implB), "TypeB should now be upgraded");
         assertEq(sat1Pm.getCurrentImplementationById(typeBId), address(implB), "TypeB sat1 should be upgraded");
     }
@@ -311,34 +313,32 @@ contract CrossChainUpgradeIntegrationTest is Test {
     // ══════════════════════════════════════════════════════════
 
     function testCrossChainAdminCallPropagates() public {
-        // Deploy MockAdminTarget on home chain (owned by homePm)
         IntegrationAdminTarget homeTarget = new IntegrationAdminTarget(address(homePm));
-        // Deploy MockAdminTarget on satellite 1 (owned by sat1Pm)
         IntegrationAdminTarget sat1Target = new IntegrationAdminTarget(address(sat1Pm));
-        // Deploy MockAdminTarget on satellite 2 (owned by sat2Pm)
         IntegrationAdminTarget sat2Target = new IntegrationAdminTarget(address(sat2Pm));
+        RemoteCommand.Release memory release = hub.fixtureRelease(_adminAction(homeTarget), 0);
+        release.destinations[0].action = _adminAction(sat1Target);
+        release.destinations[1].action = _adminAction(sat2Target);
+        hub.executeReviewed(release);
+        assertEq(homeTarget.value(), 42);
+        assertEq(sat1Target.value(), 42);
+        assertEq(sat2Target.value(), 42);
+    }
 
-        // All targets must be at the same address for cross-chain admin calls.
-        // Since they won't be, we test with separate calls for realism.
-        // The hub dispatches the same (target, data) to all satellites.
-        // For this integration test, we use separate target addresses and
-        // do two calls: one for home+sat1 target and one for sat2 target.
-
-        // Actually, cross-chain admin call sends the same target address to all chains.
-        // In production the target must be deployed at the same address on all chains.
-        // In our synchronous mock, all contracts are on the same EVM, so we can
-        // test by deploying a single target that accepts calls from any PoaManager.
-
-        // Let's use a permissive target instead:
-        IntegrationAdminTargetPermissive sharedTarget = new IntegrationAdminTargetPermissive();
-
-        bytes memory data = abi.encodeWithSignature("setValue(uint256)", 999);
-        hub.adminCallCrossChain(address(sharedTarget), data);
-
-        // The call is executed 3 times: once locally (via homePm) and once per satellite (via sat1Pm, sat2Pm)
-        // Since the mock mailbox delivers synchronously, all 3 calls happen
-        assertEq(sharedTarget.value(), 999, "Target value should be set");
-        assertEq(sharedTarget.callCount(), 3, "Should be called 3 times (home + 2 satellites)");
+    function _adminAction(IntegrationAdminTarget target) internal view returns (RemoteCommand.Action memory action) {
+        action.kind = 3;
+        action.target = address(target);
+        action.runtimeHash = address(target).codehash;
+        action.data = abi.encodeCall(target.setValueOnlyPM, (42));
+        action.returnHash = keccak256("");
+        action.beforeChecks = new RemoteCommand.StateCheck[](1);
+        action.afterChecks = new RemoteCommand.StateCheck[](1);
+        action.beforeChecks[0] = RemoteCommand.StateCheck(
+            address(target), abi.encodeWithSignature("value()"), keccak256(abi.encode(uint256(0)))
+        );
+        action.afterChecks[0] = RemoteCommand.StateCheck(
+            address(target), abi.encodeWithSignature("value()"), keccak256(abi.encode(uint256(42)))
+        );
     }
 
     // ══════════════════════════════════════════════════════════
@@ -359,7 +359,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
         assertEq(sat2Pm.getCurrentImplementationById(typeId), address(implV1), "Sat2 should start at V1");
 
         // Upgrade cross-chain to V2
-        hub.upgradeBeaconCrossChain("OrgDeployer", address(implV2), "v2");
+        hub.fixtureUpgrade("OrgDeployer", address(implV2), "v2");
 
         // Verify all chains upgraded to V2
         assertEq(homePm.getCurrentImplementationById(typeId), address(implV2), "Home should be V2");
@@ -388,7 +388,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
         assertEq(sat2Static.implementation(), address(implV1));
 
         // Upgrade cross-chain
-        hub.upgradeBeaconCrossChain("TestType", address(implV2), "v2");
+        hub.fixtureUpgrade("TestType", address(implV2), "v2");
 
         // Mirror follows, static stays
         assertEq(sat1Mirror.implementation(), address(implV2), "Mirror should follow upgrade");
@@ -428,7 +428,7 @@ contract CrossChainUpgradeIntegrationTest is Test {
         assertEq(IntegrationImplV1(address(sat2Proxy)).version(), 1);
 
         // Cross-chain upgrade to V3
-        hub.upgradeBeaconCrossChain("TestType", address(implV3), "v3");
+        hub.fixtureUpgrade("TestType", address(implV3), "v3");
 
         // All proxies now use V3
         assertEq(IntegrationImplV3(address(homeProxy)).version(), 3, "Home proxy should be V3");

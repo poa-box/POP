@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 /// @notice Minimal Hyperlane Mailbox interface — only the functions POP uses.
 interface IMailbox {
+    function localDomain() external view returns (uint32);
     /// @notice Dispatch a message to a remote chain.
     /// @param destinationDomain  Hyperlane domain ID of the target chain.
     /// @param recipientAddress   Recipient address encoded as bytes32.

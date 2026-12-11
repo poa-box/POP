@@ -74,6 +74,7 @@ contract PaymentManagerMerkleTest is Test {
 
         // Setup: mint tokens to users via executor (using request/approve flow)
         vm.startPrank(executor);
+        participationToken.setIssuanceLimits(2 * TOTAL_SUPPLY, TOTAL_SUPPLY);
         participationToken.mint(alice, ALICE_TOKENS);
         participationToken.mint(bob, BOB_TOKENS);
         participationToken.mint(charlie, CHARLIE_TOKENS);

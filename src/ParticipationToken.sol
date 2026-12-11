@@ -77,6 +77,10 @@ contract ParticipationToken is Initializable, ERC20VotesUpgradeable, ReentrancyG
         address configAdmin;
         // Required MembershipAuthority; zero means an inactive, unmigrated module.
         address membershipAuthority;
+        uint256 epochCap;
+        uint256 delegatedAwardCap;
+        uint256 issuanceEpoch;
+        uint256 issuedInEpoch;
     }
 
     bytes32 private constant _STORAGE_SLOT = keccak256("poa.participationtoken.storage");
@@ -271,10 +275,49 @@ contract ParticipationToken is Initializable, ERC20VotesUpgradeable, ReentrancyG
     }
 
     /*────── Mint by authorised modules ─────*/
+    error IssuanceLimitExceeded();
+    event IssuanceLimitsSet(uint256 epochCap, uint256 delegatedAwardCap);
+    uint256 public constant ISSUANCE_PERIOD = 7 days;
+
+    /// @notice Set this org's seven-day issuance budget and maximum delegated award in token units.
+    /// @dev Zero disables issuance. Updating the policy never replenishes an active epoch.
+    function setIssuanceLimits(uint256 epochCap, uint256 delegatedAwardCap) external onlyExecutor {
+        if (delegatedAwardCap > epochCap) revert IssuanceLimitExceeded();
+        Layout storage l = _layout();
+        l.epochCap = epochCap;
+        l.delegatedAwardCap = delegatedAwardCap;
+        emit IssuanceLimitsSet(epochCap, delegatedAwardCap);
+    }
+
+    function issuanceLimits() external view returns (uint256 epochCap, uint256 maxDelegatedAward, uint256 used) {
+        Layout storage l = _layout();
+        return
+            (
+                l.epochCap,
+                l.delegatedAwardCap,
+                l.issuanceEpoch == block.timestamp / ISSUANCE_PERIOD ? l.issuedInEpoch : 0
+            );
+    }
+
+    function _issue(address recipient, uint256 amount) private {
+        Layout storage l = _layout();
+        uint256 epoch = block.timestamp / ISSUANCE_PERIOD;
+        if (l.issuanceEpoch != epoch) {
+            l.issuanceEpoch = epoch;
+            l.issuedInEpoch = 0;
+        }
+        if (
+            (_msgSender() != l.executor && amount > l.delegatedAwardCap) || amount > l.epochCap
+                || l.issuedInEpoch > l.epochCap - amount
+        ) revert IssuanceLimitExceeded();
+        l.issuedInEpoch += amount;
+        _mint(recipient, amount);
+    }
+
     function mint(address to, uint256 amount) external nonReentrant onlyTaskOrEdu {
         if (to == address(0)) revert InvalidAddress();
         if (amount == 0) revert ZeroAmount();
-        _mint(to, amount);
+        _issue(to, amount);
     }
 
     /*────────── Request flow ─────────*/
@@ -298,7 +341,7 @@ contract ParticipationToken is Initializable, ERC20VotesUpgradeable, ReentrancyG
         if (r.requester == _msgSender()) revert NotRequester();
 
         r.approved = true;
-        _mint(r.requester, r.amount);
+        _issue(r.requester, r.amount);
 
         emit RequestApproved(id, _msgSender());
     }

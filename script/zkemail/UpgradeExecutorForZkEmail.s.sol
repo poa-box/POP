@@ -5,6 +5,7 @@ import "forge-std/Script.sol";
 import "forge-std/console.sol";
 
 import {Executor} from "../../src/Executor.sol";
+import {ReviewedRelease} from "../helpers/ReviewedRelease.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
 
@@ -13,19 +14,18 @@ import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.
  * Upgrade the Executor beacon for ZK Email — CROSS-CHAIN  —  SECURITY-CRITICAL
  * ============================================================================
  *
- * Upgrades the protocol "Executor" beacon (on BOTH Arbitrum hub + Gnosis satellite, via one Hyperlane
- * dispatch) to an impl that lets a governance batch self-target EXACTLY ONE admin function —
- * setHatMinterAuthorization — so existing orgs (whose Executor ownership is already renounced) can
- * authorize ZkEmailInvites as a hat minter via a normal vote. Every other self-targeting call still
- * reverts TargetSelf; the change is otherwise behavior-preserving and adds no storage (logic-only).
+ * Historical rollout purpose: allow organizations to authorize a ZkEmailInvites minter by vote.
+ * The current Executor also supports delayed caller rotation, pause recovery and checked calls.
+ * Build and review the complete current implementation and storage layout for each chain.
+ * The historical version label and deterministic address alone cannot identify the current runtime.
  *
- * Follows the canonical cross-chain pattern (UpgradeOrgDeployerDeadlineRules.s.sol): the impl is
- * DD-deployed at the SAME address on both chains, then PoaManagerHub.upgradeBeaconCrossChain upgrades
- * the Arbitrum beacon locally AND broadcasts to Gnosis.
+ * The released implementation is staged through DeterministicDeployer. The Hub accepts a
+ * reviewed per-chain manifest, including the predecessor, candidate runtime and destination fees.
+ * After custody handoff the corresponding target-timelock operation must have matured.
  *
- * Blast radius: this is the most security-critical contract in the system; every org's executor follows
- * this beacon in Mirror mode. Verified (2026-05-31) Test6's executor mirrors the protocol Executor
- * beacon, so the upgrade reaches it — Step3 re-asserts that on Gnosis after the relay.
+ * The upgrade affects organizations that mirror the protocol Executor beacon. Verify the
+ * Gnosis beacon and Test6 mirror after delivery. A historical CREATE3 slot occupied by a
+ * different implementation requires a separately reviewed version and a fresh salt.
  *
  * Usage:
  *   FOUNDRY_PROFILE=production forge script \
@@ -57,7 +57,6 @@ abstract contract UpgradeExecutorBase is Script {
     // Test6 executor (Mirror-mode beacon proxy) — proves the upgrade reaches an existing org (Gnosis).
     address internal constant TEST6_EXECUTOR = 0xA09F1035Ff97d17ccA40048F027c654b66B83183;
 
-    uint256 internal constant HYPERLANE_FEE = 0.005 ether;
     string internal constant VERSION = "v-zkemail-1";
     bytes32 internal constant EXECUTOR_ID = keccak256("Executor");
     // ERC-1967 beacon slot: keccak256("eip1967.proxy.beacon") - 1
@@ -65,6 +64,14 @@ abstract contract UpgradeExecutorBase is Script {
 
     function _beaconOf(address proxy) internal view returns (address) {
         return address(uint160(uint256(vm.load(proxy, BEACON_SLOT))));
+    }
+
+    function _broadcastKey() internal view returns (uint256) {
+        return vm.envUint(vm.envExists("PRIVATE_KEY") ? "PRIVATE_KEY" : "DEPLOYER_PRIVATE_KEY");
+    }
+
+    function _checkExecutorRuntime(address implementation) internal view {
+        require(implementation.codehash == keccak256(type(Executor).runtimeCode), "Unexpected Executor runtime");
     }
 
     function _ddDeployExecutor() internal returns (address addr) {
@@ -75,14 +82,14 @@ abstract contract UpgradeExecutorBase is Script {
             address deployed = dd.deploy(salt, type(Executor).creationCode);
             require(deployed == addr, "DD address mismatch");
         }
+        _checkExecutorRuntime(addr);
     }
 }
 
 contract Step1_DeployExecutorOnGnosis is UpgradeExecutorBase {
     function run() public {
-        uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
         console.log("\n=== Step 1: DD-deploy the Executor impl on Gnosis ===");
-        vm.startBroadcast(key);
+        vm.startBroadcast(_broadcastKey());
         address impl = _ddDeployExecutor();
         vm.stopBroadcast();
         require(impl.code.length > 0, "impl has no code");
@@ -93,18 +100,16 @@ contract Step1_DeployExecutorOnGnosis is UpgradeExecutorBase {
 
 contract Step2_UpgradeExecutorFromArbitrum is UpgradeExecutorBase {
     function run() public {
-        uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
-        address sender = vm.addr(key);
         PoaManagerHub hub = PoaManagerHub(payable(ARB_HUB));
-        require(hub.owner() == sender, "Sender must own the Hub");
+        // The checked release executes through the owning timelock after handoff.
         require(!hub.paused(), "Hub is paused");
-        require(sender.balance >= HYPERLANE_FEE, "need >= 0.005 ETH on Arbitrum for the Hyperlane msg");
 
         console.log("\n=== Step 2: deploy Executor impl on Arbitrum + upgrade beacon cross-chain ===");
-        vm.startBroadcast(key);
+        vm.startBroadcast(_broadcastKey());
         address impl = _ddDeployExecutor();
-        hub.upgradeBeaconCrossChain{value: HYPERLANE_FEE}("Executor", impl, VERSION);
         vm.stopBroadcast();
+        // This local script call separates staging from submission. It never enters the broadcast queue.
+        this.submitReviewedRelease(impl);
 
         require(
             IPoaManagerViewExec(ARB_POA_MANAGER).getCurrentImplementationById(EXECUTOR_ID) == impl,
@@ -113,6 +118,13 @@ contract Step2_UpgradeExecutorFromArbitrum is UpgradeExecutorBase {
         console.log("  Executor impl:", impl);
         console.log("Arbitrum Executor upgrade: PASS. Wait ~5 min for relay, then Step3_VerifyExecutorGnosis.");
     }
+
+    function submitReviewedRelease(address implementation) external {
+        require(msg.sender == address(this), "Script orchestration only");
+        vm.startBroadcast(_broadcastKey());
+        ReviewedRelease.upgrade(PoaManagerHub(payable(ARB_HUB)), "Executor", implementation, VERSION);
+        vm.stopBroadcast();
+    }
 }
 
 contract Step3_VerifyExecutorGnosis is UpgradeExecutorBase {
@@ -120,21 +132,17 @@ contract Step3_VerifyExecutorGnosis is UpgradeExecutorBase {
         DeterministicDeployer dd = DeterministicDeployer(DD);
         address impl = dd.computeAddress(dd.computeSalt("Executor", VERSION));
 
-        bool beaconOk = IPoaManagerViewExec(GNOSIS_POA_MANAGER).getCurrentImplementationById(EXECUTOR_ID) == impl;
-        bool test6Ok = IBeaconImpl(_beaconOf(TEST6_EXECUTOR)).implementation() == impl;
-
-        console.log("\n=== Verify Gnosis Executor upgrade ===");
-        console.log("  Gnosis Executor beacon -> new impl:        ", beaconOk);
-        console.log("  Test6 executor (Mirror) follows the beacon:", test6Ok);
-        if (beaconOk && test6Ok) {
-            console.log("PASS: Gnosis Executor upgraded; existing orgs can self-authorize the ZkEmail minter.");
-        } else {
-            console.log("WAITING: Hyperlane message not yet relayed (retry in a few min).");
-        }
+        _checkExecutorRuntime(impl);
+        require(
+            IPoaManagerViewExec(GNOSIS_POA_MANAGER).getCurrentImplementationById(EXECUTOR_ID) == impl,
+            "Gnosis Executor beacon mismatch"
+        );
+        require(IBeaconImpl(_beaconOf(TEST6_EXECUTOR)).implementation() == impl, "Test6 Executor beacon mismatch");
+        console.log("Verified the compiled Executor runtime and both Gnosis beacon pointers:", impl);
     }
 }
 
-/// @notice Fork-sim on Arbitrum: DD-deploy the Executor impl, upgradeBeaconCrossChain as Hudson, and
+/// @notice Fork-sim on Arbitrum: stage the Executor and submit its reviewed Hub release, then
 ///         assert the Arbitrum-local beacon switched. Gnosis relay + Test6 mirror reach are verified by
 ///         Step3 after broadcast (the Test6 executor is a Gnosis proxy, not on this fork).
 contract SimUpgradeExecutorArbitrum is UpgradeExecutorBase {
@@ -147,7 +155,7 @@ contract SimUpgradeExecutorArbitrum is UpgradeExecutorBase {
         vm.startPrank(HUDSON);
         address impl = _ddDeployExecutor();
         require(impl != before, "sim: Executor v-zkemail-1 already live");
-        hub.upgradeBeaconCrossChain{value: HYPERLANE_FEE}("Executor", impl, VERSION);
+        ReviewedRelease.upgrade(hub, "Executor", impl, VERSION);
         vm.stopPrank();
 
         require(

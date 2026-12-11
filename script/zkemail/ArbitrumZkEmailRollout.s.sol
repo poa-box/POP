@@ -245,30 +245,8 @@ contract SimArbitrumZkEmailRollout is ArbitrumZkBase {
 ///         v-zkemail-4 registrations exist on the Arbitrum registry). Kept for provenance. For the
 ///         outstanding dedup, use {BroadcastArbitrumEmailDedup} below.
 contract BroadcastArbitrumZkEmailRollout is ArbitrumZkBase {
-    function run() public {
-        uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
-        require(vm.addr(key) == HUDSON, "Sender must be Hudson (Hub owner)");
-        console.log("\n=== Broadcast: Arbitrum production ZK-Email rollout ===");
-        IHubA hub = IHubA(ARB_HUB);
-
-        vm.startBroadcast(key);
-        (address execImpl, address zkImpl, address eligImpl, address hubImpl, address odImpl) = _deployImpls();
-        (address dv, address ev, address reg) = _deployInfra();
-        _seedKeysPoseidon(PoaDKIMRegistry(reg));
-        hub.adminCall(
-            ORG_DEPLOYER, abi.encodeWithSignature("setZkEmailInfrastructure(address,address,address)", dv, ev, reg)
-        );
-        _upgradeAllBeacons(hub, execImpl, zkImpl, eligImpl, hubImpl, odImpl);
-        vm.stopBroadcast();
-
-        _assertWiredAndUpgraded(dv, ev, reg, execImpl, zkImpl, eligImpl, hubImpl, odImpl);
-        console.log("  ZK_DOMAIN_VERIFIER:", dv);
-        console.log("  ZK_EMAIL_VERIFIER: ", ev);
-        console.log("  ZK_DKIM_REGISTRY:  ", reg);
-        if (vm.envOr("OPACITY_KEY_HASH", bytes32(0)) == bytes32(0)) {
-            console.log("  NOTE: opacitylabs.com NOT seeded (no OPACITY_KEY_HASH).");
-        }
-        console.log("Done. Future Arbitrum orgs deploy with the production zk-email stack.");
+    function run() public pure {
+        revert("Use the per-chain PaymasterHub liquidity migration");
     }
 }
 

@@ -39,11 +39,34 @@ contract ParticipationTokenTest is Test {
         bytes memory data = abi.encodeCall(ParticipationToken.initialize, (executor, "PToken", "PTK"));
         ERC1967Proxy proxy = new ERC1967Proxy(address(impl), data);
         token = ParticipationToken(address(proxy));
+        vm.prank(executor);
+        token.setIssuanceLimits(type(uint128).max, type(uint128).max);
         MockModuleAuthority moduleAuthority = new MockModuleAuthority(address(hats), executor);
         moduleAuthority.setSubjects(AccessV2PermKeys.PT_MEMBER, initialMemberHats);
         moduleAuthority.setSubjects(AccessV2PermKeys.PT_APPROVE, initialApproverHats);
         vm.prank(executor);
         token.setMembershipAuthority(address(moduleAuthority));
+    }
+
+    function testIssuerBudgetIsSharedAndCannotBeReplenishedWithinEpoch() public {
+        vm.startPrank(executor);
+        token.setTaskManager(taskManager);
+        token.setEducationHub(educationHub);
+        token.setIssuanceLimits(10, 6);
+        vm.stopPrank();
+        vm.prank(taskManager);
+        token.mint(member, 6);
+        vm.prank(executor);
+        token.setIssuanceLimits(10, 6);
+        vm.expectRevert(ParticipationToken.IssuanceLimitExceeded.selector);
+        vm.prank(educationHub);
+        token.mint(member, 5);
+        vm.prank(educationHub);
+        token.mint(member, 4);
+        vm.warp(block.timestamp + 7 days);
+        vm.prank(taskManager);
+        token.mint(member, 6);
+        assertEq(token.balanceOf(member), 16);
     }
 
     function testInitializeStores() public {

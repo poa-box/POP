@@ -2,6 +2,7 @@
 pragma solidity ^0.8.20;
 
 import {Initializable} from "@openzeppelin-contracts-upgradeable/contracts/proxy/utils/Initializable.sol";
+import {IMembershipAuthority} from "./interfaces/IMembershipAuthority.sol";
 import {IAuthorityRouter} from "./interfaces/IAuthorityRouter.sol";
 
 /// @notice Minimal OrgRegistry read surface the router consumes for the bind gate (ACCESS-V2-SPEC.md
@@ -72,7 +73,8 @@ contract AuthorityRouter is Initializable, IAuthorityRouter {
         address paymasterHub; // revert-wrap branch (msg.sender == hub)
         address admin; // protocol admin (pointer maintenance)
         mapping(uint256 => address) authorityByDomain; // legacy topHat domain (id >> 224) → bound authority
-        mapping(uint256 => bytes32) orgIdByDomain; // domain → orgId that bound it (unbind bookkeeping)
+        mapping(uint256 => bytes32) orgIdByDomain; // verified canonical owner persists after unbinding
+        mapping(uint256 => bool) verifiedDomain; // existing bindings require revalidation after upgrade
     }
 
     bytes32 private constant _STORAGE_SLOT = keccak256("poa.authorityrouter.storage");
@@ -149,7 +151,8 @@ contract AuthorityRouter is Initializable, IAuthorityRouter {
     /// @inheritdoc IAuthorityRouter
     /// @dev `topHatDomain` is the value carried in bits 224–255 of the org's adopted legacy ids —
     ///      i.e. `topHatId >> 224` (freeze §2 "bits 224–255"). Verified equal to the org's recorded
-    ///      topHat's domain via OrgRegistry.getTopHat; the caller must be the org's Executor.
+    ///      topHat domain. The first bind also verifies the Executor holds the root in canonical Hats.
+    ///      For pre-upgrade bindings, the org re-submits its expected authority to certify the domain.
     function bindAuthority(bytes32 orgId, uint256 topHatDomain, address authority) external {
         if (authority == address(0)) revert ZeroAddress();
         Layout storage l = _layout();
@@ -160,7 +163,20 @@ contract AuthorityRouter is Initializable, IAuthorityRouter {
         uint256 recordedDomain = IOrgRegistryRouter(l.orgRegistry).getTopHat(orgId) >> TOPHAT_DOMAIN_SHIFT;
         if (recordedDomain == 0 || topHatDomain != recordedDomain) revert TopHatDomainMismatch();
 
-        if (l.authorityByDomain[topHatDomain] != address(0)) revert AlreadyBound();
+        if (l.verifiedDomain[topHatDomain]) {
+            if (l.orgIdByDomain[topHatDomain] != orgId) revert TopHatDomainMismatch();
+            if (l.authorityByDomain[topHatDomain] != address(0)) revert AlreadyBound();
+        } else {
+            // Registry metadata alone cannot establish title. Verify the original, canonical Hats tree.
+            if (!IHatsRouter(l.hats).isWearerOfHat(executor, topHatDomain << TOPHAT_DOMAIN_SHIFT)) {
+                revert TopHatDomainMismatch();
+            }
+            l.verifiedDomain[topHatDomain] = true;
+        }
+        if (IMembershipAuthority(authority).executor() != executor || IMembershipAuthority(authority).orgId() != orgId)
+        {
+            revert TopHatDomainMismatch();
+        }
 
         l.authorityByDomain[topHatDomain] = authority;
         l.orgIdByDomain[topHatDomain] = orgId;
@@ -180,15 +196,16 @@ contract AuthorityRouter is Initializable, IAuthorityRouter {
         address bound = l.authorityByDomain[topHatDomain];
         if (bound == address(0)) revert NotBound();
 
+        if (!l.verifiedDomain[topHatDomain] || l.orgIdByDomain[topHatDomain] != orgId) revert TopHatDomainMismatch();
         delete l.authorityByDomain[topHatDomain];
-        delete l.orgIdByDomain[topHatDomain];
         emit AuthorityUnbound(orgId, topHatDomain, bound);
     }
 
     /// @inheritdoc IAuthorityRouter
     function authorityOf(uint256 id) external view returns (address) {
         if (id >= HATS_NAMESPACE_FLOOR) {
-            return _layout().authorityByDomain[id >> TOPHAT_DOMAIN_SHIFT];
+            uint256 domain = id >> TOPHAT_DOMAIN_SHIFT;
+            return _layout().verifiedDomain[domain] ? _layout().authorityByDomain[domain] : address(0);
         }
         return address(0);
     }
@@ -206,7 +223,10 @@ contract AuthorityRouter is Initializable, IAuthorityRouter {
         if (id >= HATS_NAMESPACE_FLOOR) {
             // Legacy/Hats namespace.
             address bound = _layout().authorityByDomain[id >> TOPHAT_DOMAIN_SHIFT];
-            if (bound != address(0)) return (Arm.Native, bound, false); // bound → org authority
+            if (bound != address(0)) {
+                if (!_layout().verifiedDomain[id >> TOPHAT_DOMAIN_SHIFT]) return (Arm.ForcedEmpty, address(0), true);
+                return (Arm.Native, bound, false);
+            }
             return (Arm.Passthrough, _layout().hats, false); // unbound → real Hats (safe zeros)
         }
         // id < 2^224: check bits 64..223 for an embedded authority address.

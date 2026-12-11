@@ -5,6 +5,18 @@ on:
     branches: [main]
   pull_request:
   workflow_dispatch:
+    inputs:
+      release_type:
+        description: Fresh infrastructure or verification of an existing beacon upgrade
+        type: choice
+        options: [upgrade, fresh]
+        default: upgrade
+      storage_baseline:
+        description: Full source commit used to build the deployed predecessor (required for upgrade)
+        type: string
+      upgrade_manifest:
+        description: Repository path to the reviewed per-target release manifest (required for upgrade)
+        type: string
 
 # pull-requests: write lets the coverage job post its sticky PR comment.
 permissions:
@@ -57,13 +69,79 @@ jobs:
       # to main via the deploy-testnet job below — deploying every PR was noisy, burned
       # testnet funds, and failed on unoptimized bytecode (see DEPLOY_ENV_VARS note there).
 
-      # NOTE: upgrade-safety auto-runs only when .github/upgrades.json exists (new
-      # etherform diffs each listed contract against main). Intentionally not added
-      # here yet — enable it in a follow-up once this branch is on main (so main is the
-      # comparison baseline): add .github/upgrades.json + foundry.toml storageLayout.
     secrets:
       PRIVATE_KEY: ${{ secrets.PRIVATE_KEY }}
       RPC_URL: ${{ secrets.HOODI_RPC_URL }}
+
+  storage-layout:
+    name: Upgrade storage compatibility
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          submodules: recursive
+      - name: Select comparison baseline
+        id: baseline
+        env:
+          EVENT: ${{ github.event_name }}
+          MODE: ${{ inputs.release_type }}
+          REFERENCE: ${{ github.event.pull_request.base.sha || github.event.before || inputs.storage_baseline }}
+          MANIFEST: ${{ inputs.upgrade_manifest }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          mode=compare
+          if [[ "$EVENT" == workflow_dispatch && "$MODE" == fresh ]]; then
+            mode=fresh
+          elif [[ "$EVENT" == push && "$REFERENCE" == 0000000000000000000000000000000000000000 ]]; then
+            mode=fresh
+          else
+            [[ "$REFERENCE" =~ ^[a-fA-F0-9]{40}$ ]]
+            if [[ "$EVENT" == workflow_dispatch ]]; then
+              test -f "$MANIFEST"
+              [[ "$(jq -er .baseline_commit "$MANIFEST")" == "$REFERENCE" ]]
+            fi
+          fi
+          echo "mode=$mode" >> "$GITHUB_OUTPUT"
+      - name: Check out reference revision
+        if: steps.baseline.outputs.mode == 'compare'
+        uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          ref: ${{ github.event.pull_request.base.sha || github.event.before || inputs.storage_baseline }}
+          path: .layout-reference
+          submodules: recursive
+      - uses: actions/checkout@93cb6efe18208431cddfb8368fd83d5badbf9bfd
+        with:
+          repository: BreadchainCoop/etherform
+          ref: '5e1256312be0d7964584651609acaf2c8de53d25'
+          path: .etherform
+          sparse-checkout: .github/actions
+      - uses: ./.etherform/.github/actions/setup
+        with:
+          foundry-version: 'nightly-dd0a687aa36ec731b6ea2cda2aa4f32e192814fa'
+      - name: Compare reference and candidate including manual storage namespaces
+        env:
+          FOUNDRY_PROFILE: production
+        run: |
+          set -euo pipefail
+          forge build src --sizes --build-info --ast --extra-output storageLayout --out out-layout
+          if [[ "${{ steps.baseline.outputs.mode }}" == compare ]]; then
+            (cd .layout-reference && forge build src --build-info --ast --extra-output storageLayout --out out-layout)
+            python3 script/ci/check_storage_layout.py .layout-reference/out-layout/build-info out-layout/build-info
+          else
+            python3 script/ci/check_storage_layout.py out-layout/build-info out-layout/build-info
+          fi
+          FOUNDRY_PROFILE=default forge test --match-test testReferencePaymentRoundTrip
+      - name: Compile deployment and migration script bytecode
+        env:
+          FOUNDRY_PROFILE: production
+        run: forge build script
+      - name: Verify both builds against the reviewed chain deployment
+        if: github.event_name == 'workflow_dispatch' && inputs.release_type == 'upgrade'
+        env:
+          UPGRADE_AUDIT_RPC_URL: ${{ secrets.UPGRADE_AUDIT_RPC_URL }}
+          MANIFEST: ${{ inputs.upgrade_manifest }}
+        run: python3 script/ci/verify_upgrade_release.py "$MANIFEST" .layout-reference/out-layout out-layout
 
   coverage:
     name: Coverage Report
@@ -120,7 +198,6 @@ jobs:
           RPC_URL: ${{ secrets.HOODI_RPC_URL }}
         run: |
           set -euo pipefail
-          python3 -B -m unittest discover -s script/ci -p 'test_*.py' -v
           # Let Forge install and verify the pinned compiler without rebuilding this repo.
           # SVM prefers this directory when it exists (otherwise its path is platform-specific).
           mkdir -p "$HOME/.svm"
@@ -129,6 +206,8 @@ jobs:
           printf 'pragma solidity 0.8.33; contract CompilerProbe {}\n' > "$coverage_bootstrap/src/CompilerProbe.sol"
           forge build --root "$coverage_bootstrap" --use 0.8.33
           export POA_COVERAGE_SOLC="$HOME/.svm/0.8.33/solc-0.8.33"
+          export STORAGE_LAYOUT_SOLC="$POA_COVERAGE_SOLC"
+          python3 -B -m unittest discover -s script/ci -p 'test_*.py' -v
           # Forge's minimum-IR preset also fails on AccessFactory. The adapter restores
           # the passing default-profile optimizer settings without altering any sources.
           forge coverage --ir-minimum --use ./script/ci/coverage_solc.py --report summary --report lcov --report-file lcov.info 2>&1 | tee coverage-raw.txt
@@ -167,7 +246,7 @@ jobs:
   # Production-profile bytecode (optimizer on / cancun) fits and matches mainnet.
   deploy-testnet:
     name: Deploy Testnet (main)
-    needs: [cicd, coverage]
+    needs: [cicd, coverage, storage-layout]
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     uses: BreadchainCoop/etherform/.github/workflows/_deploy-testnet.yml@180aa91926a02ce2045f9a7e3ed08be9395ecfab
     with:

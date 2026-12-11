@@ -48,22 +48,9 @@ contract CashOutPasskeyFlowTest is Test {
     address constant BUNGEE_GATEWAY_ARB = 0xCdEa28Ee7BD5bf7710B294d9391e1b6A318d809a;
     address constant USDC_ARB = 0xaf88d065e77c8cC2239327C5EDb3A432268e5831;
 
-    address constant BUNGEE_GATEWAY_BASE = 0x84F06fBaCc4b64CA2f72a4B26191DAD97f2b52BA;
     address constant USDC_BASE = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
-    address constant CASHOUT_RELAY_BASE = 0xA65414A21dc114199cAfD7c6c3ed99488Eb9eFE5;
 
     uint32 constant DEFAULT_SWITCHBOARD = 1;
-
-    /// @dev Same encoding the relay decodes on Base
-    struct CashOutParams {
-        address depositor;
-        bytes32 paymentMethod;
-        bytes32 payeeDetailsHash;
-        bytes32 fiatCurrency;
-        uint256 conversionRate;
-        uint256 minIntentAmount;
-        uint256 maxIntentAmount;
-    }
 
     /// @dev Simulated passkey smart account
     address smartAccount;
@@ -94,33 +81,6 @@ contract CashOutPasskeyFlowTest is Test {
         assertTrue(_findRequestCreatedLog(logs), "SingleOutputRequestCreated must fire");
     }
 
-    function test_DestinationPayload_RoundTripsThroughInbox() public {
-        uint256 amount = 25 * 1e6;
-        deal(USDC_ARB, smartAccount, amount);
-
-        bytes32 expectedPayeeHash = keccak256("venmo:hudsonhrh");
-        IBungeeInbox.Request memory req = _buildRequest(smartAccount, amount);
-        req.destinationPayload = abi.encode(_buildCashOutParams(smartAccount, expectedPayeeHash, amount));
-
-        vm.startPrank(smartAccount, smartAccount);
-        IERC20(USDC_ARB).approve(BUNGEE_INBOX_ARB, amount);
-        vm.recordLogs();
-        IBungeeInbox(BUNGEE_INBOX_ARB).createRequest(req, smartAccount);
-        vm.stopPrank();
-
-        Vm.Log[] memory logs = vm.getRecordedLogs();
-        bytes memory emittedRequest = _extractRequestBytes(logs);
-        assertGt(emittedRequest.length, 0, "request bytes must be emitted");
-
-        IBungeeInbox.Request memory decoded = abi.decode(emittedRequest, (IBungeeInbox.Request));
-        assertEq(decoded.destinationPayload, req.destinationPayload, "destinationPayload must round-trip");
-
-        CashOutParams memory params = abi.decode(decoded.destinationPayload, (CashOutParams));
-        assertEq(params.depositor, smartAccount);
-        assertEq(params.payeeDetailsHash, expectedPayeeHash);
-        assertEq(params.maxIntentAmount, amount);
-    }
-
     function test_PasskeyBatch_FailsWithoutApproval() public {
         uint256 amount = 10 * 1e6;
         deal(USDC_ARB, smartAccount, amount);
@@ -132,7 +92,7 @@ contract CashOutPasskeyFlowTest is Test {
         IBungeeInbox(BUNGEE_INBOX_ARB).createRequest(req, smartAccount);
     }
 
-    function test_RequestEncodesRelayAsReceiver() public {
+    function test_RequestDeliversToPayerWalletWithoutCallback() public {
         uint256 amount = 10 * 1e6;
         deal(USDC_ARB, smartAccount, amount);
 
@@ -147,7 +107,8 @@ contract CashOutPasskeyFlowTest is Test {
         Vm.Log[] memory logs = vm.getRecordedLogs();
         bytes memory emittedRequest = _extractRequestBytes(logs);
         IBungeeInbox.Request memory decoded = abi.decode(emittedRequest, (IBungeeInbox.Request));
-        assertEq(decoded.basicReq.receiver, CASHOUT_RELAY_BASE, "receiver must be relay");
+        assertEq(decoded.basicReq.receiver, smartAccount, "receiver must be payer wallet");
+        assertEq(decoded.destinationPayload.length, 0, "wallet delivery has no callback");
         assertEq(decoded.basicReq.destinationChainId, 8453, "destination must be Base");
         assertEq(decoded.basicReq.outputToken, USDC_BASE, "output must be Base USDC");
     }
@@ -170,7 +131,7 @@ contract CashOutPasskeyFlowTest is Test {
                 deadline: block.timestamp + 10 minutes,
                 nonce: block.timestamp + uint160(user), // unique per (user, time)
                 sender: BUNGEE_INBOX_ARB, // ← must be the inbox itself
-                receiver: CASHOUT_RELAY_BASE,
+                receiver: user,
                 delegate: BUNGEE_DELEGATE,
                 bungeeGateway: BUNGEE_GATEWAY_ARB,
                 switchboardId: DEFAULT_SWITCHBOARD,
@@ -184,25 +145,9 @@ contract CashOutPasskeyFlowTest is Test {
             minSwapOutput: 0,
             metadata: bytes32(0),
             affiliateFees: abi.encode(AFFILIATE_FEE_TAKER, amount / 1000), // 0.1%
-            minDestGas: 250_000,
-            destinationPayload: abi.encode(_buildCashOutParams(user, keccak256("test-payee"), amount)),
+            minDestGas: 0,
+            destinationPayload: "",
             exclusiveTransmitter: address(0)
-        });
-    }
-
-    function _buildCashOutParams(address depositor, bytes32 payeeHash, uint256 maxAmount)
-        internal
-        pure
-        returns (CashOutParams memory)
-    {
-        return CashOutParams({
-            depositor: depositor,
-            paymentMethod: keccak256("venmo"),
-            payeeDetailsHash: payeeHash,
-            fiatCurrency: keccak256("USD"),
-            conversionRate: 0.98e18,
-            minIntentAmount: 1e6,
-            maxIntentAmount: maxAmount
         });
     }
 

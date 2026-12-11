@@ -44,6 +44,8 @@ contract ParticipationTokenAccessV2Test is Test {
         bytes memory initCall = abi.encodeCall(ParticipationToken.initialize, (executor, "Participation", "PT"));
         ERC1967Proxy proxy = new ERC1967Proxy(address(impl), initCall);
         pt = ParticipationToken(address(proxy));
+        vm.prank(executor);
+        pt.setIssuanceLimits(type(uint128).max, type(uint128).max);
 
         auth = _deployAuthority();
     }

@@ -4,6 +4,9 @@ pragma solidity ^0.8.20;
 import "forge-std/Test.sol";
 import "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
 import "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
+import {Base64} from "@openzeppelin/contracts/utils/Base64.sol";
+import {IPasskeyAccount} from "../src/interfaces/IPasskeyAccount.sol";
+import {PasskeyAccount} from "../src/PasskeyAccount.sol";
 import "../src/UniversalAccountRegistry.sol";
 
 /// @dev Mock passkey factory that returns deterministic addresses for testing.
@@ -611,6 +614,139 @@ contract UARTest is Test {
         vm.prank(user);
         vm.expectRevert(UniversalAccountRegistry.AccountUnknown.selector);
         reg.setProfileMetadata(keccak256("new-profile"));
+    }
+
+    function testMetadataFollowsActiveCredentialAfterRotation() public {
+        MockPasskeyFactory factory = new MockPasskeyFactory();
+        reg.setPasskeyFactory(address(factory));
+        bytes32 enrollmentId = keccak256("enrollment");
+        bytes32 replacementId = keccak256("replacement");
+        (uint256 enrollmentX, uint256 enrollmentY) = vm.publicKeyP256(1);
+        (uint256 replacementX, uint256 replacementY) = vm.publicKeyP256(2);
+
+        UpgradeableBeacon beacon = new UpgradeableBeacon(address(new PasskeyAccount()), address(this));
+        address account = address(
+            new BeaconProxy(
+                address(beacon),
+                abi.encodeCall(
+                    PasskeyAccount.initialize,
+                    (address(factory), enrollmentId, bytes32(enrollmentX), bytes32(enrollmentY))
+                )
+            )
+        );
+        factory.setAddress(enrollmentId, bytes32(enrollmentX), bytes32(enrollmentY), 0, account);
+
+        vm.startPrank(account);
+        reg.registerAccount("passkey");
+        PasskeyAccount(payable(account)).addCredential(replacementId, bytes32(replacementX), bytes32(replacementY));
+        PasskeyAccount wallet = PasskeyAccount(payable(account));
+        wallet.proveCredential(replacementId, _passkeyAssertion(wallet.credentialProofChallenge(replacementId), 2));
+        wallet.removeCredential(enrollmentId);
+        vm.stopPrank();
+
+        bytes32 metadata = keccak256("updated profile");
+        uint256 deadline = block.timestamp + 1 days;
+
+        WebAuthnLib.WebAuthnAuth memory emptyAssertion;
+        vm.expectCall(account, abi.encodeCall(IPasskeyAccount.getCredential, (enrollmentId)));
+        vm.expectRevert(UniversalAccountRegistry.InvalidSigner.selector);
+        reg.setProfileMetadataByPasskeySig(
+            enrollmentId, bytes32(enrollmentX), bytes32(enrollmentY), 0, metadata, deadline, 0, emptyAssertion
+        );
+        assertEq(reg.nonces(account), 0);
+
+        WebAuthnLib.WebAuthnAuth memory auth = _metadataAssertion(account, metadata, deadline, 2);
+        reg.setProfileMetadataByActivePasskeySig(account, replacementId, metadata, deadline, 0, auth);
+        assertEq(reg.getProfileMetadata(account), metadata);
+        assertEq(reg.nonces(account), 1);
+    }
+
+    function testRegistrationUsesEnrollmentBeforeDeploymentAndActiveCredentialAfterRotation() public {
+        MockPasskeyFactory factory = new MockPasskeyFactory();
+        reg.setPasskeyFactory(address(factory));
+        bytes32 enrollmentId = keccak256("enrollment");
+        bytes32 replacementId = keccak256("replacement");
+        (uint256 enrollmentX, uint256 enrollmentY) = vm.publicKeyP256(1);
+        (uint256 replacementX, uint256 replacementY) = vm.publicKeyP256(2);
+
+        address counterfactual = address(0xCAFE);
+        factory.setAddress(enrollmentId, bytes32(enrollmentX), bytes32(enrollmentY), 1, counterfactual);
+        uint256 deadline = block.timestamp + 1 days;
+        reg.registerAccountByPasskeySig(
+            enrollmentId,
+            bytes32(enrollmentX),
+            bytes32(enrollmentY),
+            1,
+            "future-passkey",
+            deadline,
+            0,
+            _registrationAssertion(counterfactual, "future-passkey", deadline, 1)
+        );
+        assertEq(reg.nonces(counterfactual), 1);
+
+        PasskeyAccount wallet = PasskeyAccount(
+            payable(address(
+                    new BeaconProxy(
+                        address(new UpgradeableBeacon(address(new PasskeyAccount()), address(this))),
+                        abi.encodeCall(
+                            PasskeyAccount.initialize,
+                            (address(factory), enrollmentId, bytes32(enrollmentX), bytes32(enrollmentY))
+                        )
+                    )
+                ))
+        );
+        address account = address(wallet);
+        factory.setAddress(enrollmentId, bytes32(enrollmentX), bytes32(enrollmentY), 0, account);
+        vm.startPrank(account);
+        wallet.addCredential(replacementId, bytes32(replacementX), bytes32(replacementY));
+        wallet.proveCredential(replacementId, _passkeyAssertion(wallet.credentialProofChallenge(replacementId), 2));
+        wallet.removeCredential(enrollmentId);
+        vm.stopPrank();
+
+        WebAuthnLib.WebAuthnAuth memory retired = _registrationAssertion(account, "rotated", deadline, 1);
+        vm.expectRevert(UniversalAccountRegistry.InvalidSigner.selector);
+        reg.registerAccountByPasskeySig(
+            enrollmentId, bytes32(enrollmentX), bytes32(enrollmentY), 0, "rotated", deadline, 0, retired
+        );
+        assertEq(reg.nonces(account), 0);
+        reg.registerAccountByActivePasskeySig(
+            account, replacementId, "rotated", deadline, 0, _registrationAssertion(account, "rotated", deadline, 2)
+        );
+        assertEq(reg.nonces(account), 1);
+    }
+
+    function _registrationAssertion(address account, string memory username, uint256 deadline, uint256 privateKey)
+        private
+        view
+        returns (WebAuthnLib.WebAuthnAuth memory)
+    {
+        bytes32 typehash =
+            keccak256("RegisterPasskeyAccount(address user,string username,uint256 nonce,uint256 deadline)");
+        bytes32 structHash = keccak256(abi.encode(typehash, account, keccak256(bytes(username)), uint256(0), deadline));
+        return _passkeyAssertion(keccak256(abi.encodePacked("\x19\x01", _domainSeparator(), structHash)), privateKey);
+    }
+
+    function _metadataAssertion(address account, bytes32 metadata, uint256 deadline, uint256 privateKey)
+        private
+        view
+        returns (WebAuthnLib.WebAuthnAuth memory auth)
+    {
+        bytes32 structHash = keccak256(abi.encode(_SET_PROFILE_TYPEHASH, account, metadata, uint256(0), deadline));
+        return _passkeyAssertion(keccak256(abi.encodePacked("\x19\x01", _domainSeparator(), structHash)), privateKey);
+    }
+
+    function _passkeyAssertion(bytes32 challenge, uint256 privateKey)
+        private
+        view
+        returns (WebAuthnLib.WebAuthnAuth memory auth)
+    {
+        auth.authenticatorData = abi.encodePacked(bytes32(0), uint8(1), uint32(0));
+        bytes memory jsonPrefix = '{"type":"webauthn.get","challenge":"';
+        auth.clientDataJSON = abi.encodePacked(jsonPrefix, Base64.encodeURL(abi.encode(challenge)), '"}');
+        auth.typeIndex = bytes('{"type":"').length;
+        auth.challengeIndex = jsonPrefix.length;
+        (auth.r, auth.s) =
+            vm.signP256(privateKey, sha256(abi.encodePacked(auth.authenticatorData, sha256(auth.clientDataJSON))));
     }
 
     function testSetProfileMetadataByPasskeySigNoFactory() public {

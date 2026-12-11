@@ -4,6 +4,7 @@ pragma solidity ^0.8.30;
 /*  OpenZeppelin v5.3 Upgradeables  */
 import {Initializable} from "@openzeppelin-contracts-upgradeable/contracts/proxy/utils/Initializable.sol";
 import {IHats} from "lib/hats-protocol/src/Interfaces/IHats.sol";
+import {BallotPolicy} from "./libs/BallotPolicy.sol";
 import {IExecutor} from "./Executor.sol";
 import {VotingMath} from "./libs/VotingMath.sol";
 import {VotingErrors} from "./libs/VotingErrors.sol";
@@ -237,7 +238,34 @@ contract HybridVoting is Initializable {
     }
 
     function pause() external onlyExecutor {
+        BallotPolicy.layout().resumeAt = uint64(block.timestamp) + BallotPolicy.MAX_PAUSE;
         _pause();
+    }
+
+    function recoverExpiredPause() external {
+        if (_layout()._paused && BallotPolicy.recoverPause()) _unpause();
+    }
+
+    function proposalPolicy(uint256 id) external view exists(id) returns (BallotPolicy.Snapshot memory) {
+        return BallotPolicy.layout().snapshots[id];
+    }
+
+    /// @notice Set timing for future binding proposals. The governor's existing duration bounds still apply.
+    /// @dev A zero delay allows execution as soon as voting closes. A zero window disables expiry.
+    function setBindingTiming(uint32 minimumVoteMinutes, uint32 reviewDelaySeconds, uint32 executionWindowSeconds)
+        external
+        onlyExecutor
+    {
+        BallotPolicy.setTiming(minimumVoteMinutes, reviewDelaySeconds, executionWindowSeconds, MAX_DURATION);
+    }
+
+    /// @notice Organization-configured timing. Zero minimum means the governor's existing voting floor applies.
+    function bindingTiming()
+        external
+        view
+        returns (uint32 minimumVoteMinutes, uint32 reviewDelaySeconds, uint32 executionWindowSeconds)
+    {
+        return BallotPolicy.timing();
     }
 
     function unpause() external onlyExecutor {
@@ -353,7 +381,8 @@ contract HybridVoting is Initializable {
     /// @dev Adds per-proposal overrides alongside the original createProposal selector:
     ///      - `quorumOverride`/`equalWeight` are only allowed on RESTRICTED polls (`hatIds.length > 0`);
     ///        an unrestricted proposal MUST pass 0/false or it reverts (InvalidQuorum).
-    ///      - Executable proposals raise-only: effective quorum = max(globalQuorum, override).
+    ///      - Binding proposals require the full electorate and original classes, and reserve the final
+    ///        no-action option for rejection. Restricted proposals can only signal.
     ///      - Non-executable signal polls: effective quorum = override.
     ///      - `equalWeight` snapshots a single synthetic DIRECT class {slicePct:100, hatIds: pollHatIds}
     ///        so every eligible voter counts once regardless of token balances; vote()/announceWinner()

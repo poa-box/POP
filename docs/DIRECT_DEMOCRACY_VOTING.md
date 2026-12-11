@@ -32,7 +32,7 @@ Founding member or newest hire—your voice matters just as much as anyone else'
 | **Weighted Distribution** | Voters can split their vote across multiple options |
 | **Role-Based Permissions** | Hats Protocol integration for fine-grained access control |
 | **On-Chain Execution** | Winning proposals can automatically execute smart contract calls |
-| **Poll-Specific Voting** | Restrict certain votes to specific roles (e.g., department decisions) |
+| **Poll-Specific Voting** | Restrict a signaling poll to selected roles. Binding proposals use the configured electorate. |
 | **Upgradeable** | UUPS proxy pattern for safe evolution |
 
 ### What Makes It Different
@@ -65,14 +65,11 @@ Poll-specific hat restrictions allow organizations to limit certain decisions to
 - **Engineering tooling?** Let the engineers decide.
 - **Organization-wide policy?** Everyone votes.
 
-### 3. Majority Rules, With Nuance
+### 3. Quorum and support
 
-The contract requires a **strict majority** for winner determination. The winning option must:
+Each binding proposal snapshots the organization’s two independent settings. Quorum counts distinct eligible voters. The support threshold, configurable from 1% to 100%, is the share of cast weight needed by the winning option. The winner must also have a strict lead. With quorum one, a single eligible voter can approve. With quorum two, the same vote alone cannot execute an action. A ballot with zero votes or a tie cannot execute.
 
-1. Exceed the quorum threshold (configurable, e.g., 50%)
-2. Have more votes than any other option
-
-This prevents plurality wins where a minority option squeaks through.
+The proposer chooses a voting duration between one minute and 30 days. The organization’s Executor can call `setBindingTiming(minimumVoteMinutes, reviewDelaySeconds, executionWindowSeconds)` on this governor to set additional timing for binding ballots. The default is zero for each field. An approved action can then execute as soon as voting ends and has no deadline. `proposalPolicy(id)` records the first executable timestamp and inclusive expiry for that ballot. An expiry of zero means unlimited. Later changes to the organization’s settings apply to new ballots.
 
 ### 4. Transparency
 
@@ -150,43 +147,9 @@ vote(proposalId, [0, 2, 4], [50, 30, 20]);
 
 ### Winner Determination
 
-The contract uses `VotingMath.pickWinnerMajority()` with **strict majority** requirement:
+The governor first checks the participating voter count against the ballot’s effective quorum. A binding ballot uses the organization’s snapshotted quorum. Only a restricted, nonbinding poll can specify a quorum override. Each participant distributes 100 points across the options. The highest-scoring option must reach the snapshotted percentage of the points cast and strictly exceed the runner-up. The final choice on a binding ballot rejects the action.
 
-```solidity
-// From VotingMath.sol
-function pickWinnerMajority(
-    uint256[] memory optionScores,
-    uint256 totalWeight,
-    uint8 quorumPct,
-    bool requireStrictMajority  // ← true for DirectDemocracy
-) internal pure returns (uint256 win, bool ok, uint256 hi, uint256 second) {
-    // ...
-
-    // Quorum check: hi * 100 > totalWeight * quorumPct
-    bool quorumMet = (hi * 100 > totalWeight * quorumPct);
-    bool meetsMargin = requireStrictMajority ? (hi > second) : (hi >= second);
-
-    ok = quorumMet && meetsMargin;
-}
-```
-
-**Example calculation:**
-
-Say 10 workers vote on a proposal with 50% quorum:
-- Total weight: 10 voters × 100 points = 1,000
-- Quorum threshold: 1,000 × 50% = 500
-
-| Option | Votes | Meets Quorum? | Wins? |
-|--------|-------|---------------|-------|
-| A      | 600   | Yes (600 > 500) | Yes (600 > 300) |
-| B      | 300   | -             | No    |
-| C      | 100   | -             | No    |
-
-Option A wins with 600 votes, exceeding both quorum and second place.
-
-**Invalid scenarios:**
-- Tie: A=400, B=400, C=200 → No winner (A not > B)
-- Low turnout: A=300, B=200, C=100 (6 voters) → No winner (300 < 500 quorum)
+With six eligible voters participating, a 50% threshold requires 300 of their 600 points. A split of 300, 200 and 100 passes the support test exactly and the first option wins if quorum is six or lower. A split of 300 and 300 is a tie. With quorum seven, neither split permits execution.
 
 ---
 
@@ -233,7 +196,7 @@ enum HatType {
 
 ### Poll-Specific Restrictions
 
-When creating a proposal, you can restrict voting to specific hat holders:
+For a nonbinding poll, the proposer can narrow voting to eligible holders of specified roles. Binding proposals use the organization’s configured electorate.
 
 ```solidity
 // General proposal - anyone with voting hat can vote
@@ -252,7 +215,7 @@ createProposal(
     descHash,
     minutesDuration,
     3,  // GitHub Actions / GitLab CI / Jenkins
-    batches,
+    new IExecutor.Call[][](3),  // All options are signaling only
     [engineeringHatId]  // ← Only engineers can vote
 );
 ```
@@ -303,10 +266,12 @@ struct Layout {
     mapping(address => bool) allowedTarget; // Execution whitelist
     uint256[] votingHatIds;           // Who can vote
     uint256[] creatorHatIds;          // Who can create proposals
-    uint8 quorumPercentage;           // 1-100
+    uint8 thresholdPct;              // Required support percentage, 1–100
     Proposal[] _proposals;            // All proposals
     bool _paused;                     // Emergency stop
     uint256 _lock;                    // Reentrancy guard
+    uint32 quorum;                    // Distinct voters required
+    // Additional append-only fields omitted.
 }
 ```
 
@@ -317,19 +282,17 @@ Sets up the contract with initial configuration:
 
 ```solidity
 function initialize(
-    address hats_,           // Hats Protocol address
-    address executor_,       // Executor contract
-    uint256[] calldata initialHats,      // Initial voting hats
-    uint256[] calldata initialCreatorHats, // Initial creator hats
-    address[] calldata initialTargets,   // Allowed execution targets
-    uint8 quorumPct          // e.g., 50 for 50%
+    address executor_,
+    address[] calldata initialTargets,
+    uint8 thresholdPct_,
+    uint32 quorum_
 ) external initializer
 ```
 
 **Example:** A new cooperative initializes with:
 - All members can vote (member hat)
 - Only coordinators can create proposals (coordinator hat)
-- 60% quorum required for valid decisions
+- 60% support required for the winning option
 
 #### `createProposal()`
 Creates a new voting proposal:
@@ -341,14 +304,14 @@ function createProposal(
     uint32 minutesDuration,         // 1 to 43,200 (30 days)
     uint8 numOptions,               // 1 to 50
     IExecutor.Call[][] calldata batches, // Execution per option
-    uint256[] calldata hatIds       // Restricted voting (empty = open)
+    uint256[] calldata hatIds       // Optional role restriction for signaling polls
 ) external onlyCreator whenNotPaused
 ```
 
 **Validation:**
 - Title cannot be empty
 - Duration within bounds
-- Options count within limits
+- Binding proposals have at least two options and an empty final rejection batch.
 - Execution targets must be whitelisted
 
 #### `vote()`
@@ -425,9 +388,9 @@ Bob:   100 points (Chen: 100)
 Carla:  40 points (Jose: 40)
 
 Total: 300 points (3 voters × 100)
-Quorum (50%): 150 needed
+Support threshold (50%): 150 points needed
 
-Alice wins with 160 > 150 (quorum) and 160 > 100 (second place)
+Alice wins with 160 > 150 (support threshold) and 160 > 100 (second place)
 ```
 
 ### Example 2: Electing a Coordinator
@@ -437,7 +400,7 @@ A tech cooperative elects their annual coordinator. This vote has **on-chain exe
 **Setup:**
 ```solidity
 // Prepare execution batches
-IExecutor.Call[][] memory batches = new IExecutor.Call[][](3);
+IExecutor.Call[][] memory batches = new IExecutor.Call[][](4);
 
 // Option 0: Alice wins → mint coordinator hat to Alice
 batches[0] = new IExecutor.Call[](1);
@@ -475,12 +438,15 @@ batches[2][0] = IExecutor.Call({
     )
 });
 
+// Option 3 rejects the appointment.
+batches[3] = new IExecutor.Call[](0);
+
 // Create election
 createProposal(
     bytes("2025 Coordinator Election"),
     electionDescHash,
     20160,  // 14 days voting
-    3,
+    4,
     batches,
     []  // All members vote
 );
@@ -505,7 +471,7 @@ A community organization decides how to allocate a 10 ETH grant between three pr
 **Setup:**
 ```solidity
 // Execution batches for each allocation strategy
-IExecutor.Call[][] memory batches = new IExecutor.Call[][](3);
+IExecutor.Call[][] memory batches = new IExecutor.Call[][](4);
 
 // Option 0: Equal split (3.33 ETH each)
 batches[0] = new IExecutor.Call[](3);
@@ -531,11 +497,14 @@ batches[0][2] = IExecutor.Call({
 // Option 2: Community voted priorities
 // ... similar structure
 
+// Option 3 rejects the proposed allocations.
+batches[3] = new IExecutor.Call[](0);
+
 createProposal(
     bytes("Q1 Grant Allocation"),
     grantDescHash,
     4320,  // 3 days
-    3,
+    4,
     batches,
     []
 );
@@ -711,7 +680,8 @@ event Winner(uint256 id, uint256 winningIdx, bool valid);
 // Configuration
 event ExecutorUpdated(address newExecutor);
 event TargetAllowed(address target, bool allowed);
-event QuorumPercentageSet(uint8 pct);
+event ThresholdPctSet(uint8 pct);
+event QuorumSet(uint32 quorum);
 event ProposalCleaned(uint256 id, uint256 cleaned);
 ```
 
@@ -720,7 +690,8 @@ event ProposalCleaned(uint256 id, uint256 cleaned);
 ```solidity
 // Counts and config
 function proposalsCount() external view returns (uint256);
-function quorumPercentage() external view returns (uint8);
+function thresholdPct() external view returns (uint8);
+function quorum() external view returns (uint32);
 function paused() external view returns (bool);
 
 // Addresses
@@ -755,7 +726,7 @@ contract DirectDemocracyVotingLens {
         external view returns (bool[] memory);
 
     function getGovernanceConfig(DirectDemocracyVoting voting)
-        external view returns (address executor, address hats, uint8 quorumPercentage, uint256 proposalCount);
+        external view returns (address executor, address hats, uint8 thresholdPct, uint32 quorum, uint256 proposalCount);
 }
 ```
 

@@ -12,6 +12,10 @@ import "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
 
 /*──────────── Local contracts ───────────*/
 import {PasskeyAccount} from "../src/PasskeyAccount.sol";
+import {PasskeyAccountRecoveryFallback} from "../src/PasskeyAccountRecoveryFallback.sol";
+import {ImplementationRegistry} from "../src/ImplementationRegistry.sol";
+import {PoaManager} from "../src/PoaManager.sol";
+import {Base64} from "@openzeppelin/contracts/utils/Base64.sol";
 import {PasskeyAccountFactory} from "../src/PasskeyAccountFactory.sol";
 import {IPasskeyAccount} from "../src/interfaces/IPasskeyAccount.sol";
 import {P256Verifier} from "../src/libs/P256Verifier.sol";
@@ -90,9 +94,9 @@ contract PasskeyTest is Test {
     bytes32 constant CREDENTIAL_ID = keccak256("test_credential_1");
     bytes32 constant CREDENTIAL_ID_2 = keccak256("test_credential_2");
 
-    // Test P256 public key (not real - just for structure testing)
-    bytes32 constant PUB_KEY_X = 0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef;
-    bytes32 constant PUB_KEY_Y = 0xfedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321;
+    // P-256 public key for test private key 1.
+    bytes32 constant PUB_KEY_X = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296;
+    bytes32 constant PUB_KEY_Y = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5;
 
     // Real on-curve NIST P-256 public key (used for recovery, which now requires isValidPublicKey)
     bytes32 constant CURVE_X = 0x1ccbe91c075fc7f4f033bfa248db8fccd3565de94bbfb12f3c59ff46c271bf83;
@@ -150,7 +154,9 @@ contract PasskeyTest is Test {
         factoryImpl = new PasskeyAccountFactory();
 
         // Deploy beacons
-        accountBeacon = new UpgradeableBeacon(address(accountImpl), owner);
+        PoaManager recoveryManager = new PoaManager(address(0));
+        recoveryManager.addContractType("PasskeyAccount", address(accountImpl));
+        accountBeacon = UpgradeableBeacon(recoveryManager.getBeaconById(keccak256("PasskeyAccount")));
         factoryBeacon = new UpgradeableBeacon(address(factoryImpl), owner);
 
         // Deploy factory via beacon proxy with universal config
@@ -186,6 +192,36 @@ contract PasskeyTest is Test {
     /*════════════════════════════════════════════════════════════════════
                         PASSKEY ACCOUNT FACTORY TESTS
     ════════════════════════════════════════════════════════════════════*/
+
+    function testExistingWalletBeaconCanBeAdoptedWithoutChangingItsProxy() public {
+        PasskeyAccount implementation = new PasskeyAccount();
+        UpgradeableBeacon existing = new UpgradeableBeacon(address(implementation), address(this));
+        PasskeyAccount wallet = PasskeyAccount(payable(address(new BeaconProxy(address(existing), ""))));
+        assertEq(wallet.recoveryPolicyVersion(), 0);
+        PoaManager next = new PoaManager(address(0));
+        ImplementationRegistry registryImplementation = new ImplementationRegistry();
+        UpgradeableBeacon registryBeacon = new UpgradeableBeacon(address(registryImplementation), address(this));
+        ImplementationRegistry nextRegistry = ImplementationRegistry(
+            address(
+                new BeaconProxy(
+                    address(registryBeacon), abi.encodeCall(ImplementationRegistry.initialize, (address(next)))
+                )
+            )
+        );
+        next.updateImplRegistry(address(nextRegistry));
+        next.addContractType("OtherType", address(implementation));
+        UpgradeableBeacon other = UpgradeableBeacon(next.getBeaconById(keccak256("OtherType")));
+        vm.expectRevert(PoaManager.InvalidWalletBeacon.selector);
+        next.adoptWalletBeacon(other, address(implementation), address(implementation).codehash, "duplicate");
+        vm.expectRevert(PoaManager.InvalidWalletBeacon.selector);
+        next.adoptWalletBeacon(existing, address(implementation), address(implementation).codehash, "adoption");
+        existing.transferOwnership(address(next));
+        next.adoptWalletBeacon(existing, address(implementation), address(implementation).codehash, "adoption");
+        assertEq(next.getBeaconById(keccak256("PasskeyAccount")), address(existing));
+        assertGt(wallet.recoveryPolicyVersion(), 0);
+        vm.expectRevert(PoaManager.ManagedBeaconTarget.selector);
+        next.adminCall(address(existing), abi.encodeCall(existing.transferOwnership, (address(this))));
+    }
 
     function testFactoryInitialization() public view {
         assertEq(factory.poaManager(), owner);
@@ -392,12 +428,58 @@ contract PasskeyTest is Test {
         account.addCredential(CREDENTIAL_ID, PUB_KEY_X, PUB_KEY_Y);
     }
 
+    function _credentialProof(PasskeyAccount account, bytes32 credentialId)
+        private
+        view
+        returns (WebAuthnLib.WebAuthnAuth memory auth)
+    {
+        bytes memory prefix = '{"type":"webauthn.get","challenge":"';
+        auth.authenticatorData = abi.encodePacked(bytes32(0), uint8(1), uint32(0));
+        auth.clientDataJSON = abi.encodePacked(
+            prefix, Base64.encodeURL(abi.encode(account.credentialProofChallenge(credentialId))), '"}'
+        );
+        auth.challengeIndex = prefix.length;
+        auth.typeIndex = bytes('{"type":"').length;
+        (auth.r, auth.s) = vm.signP256(1, sha256(abi.encodePacked(auth.authenticatorData, sha256(auth.clientDataJSON))));
+    }
+
+    function testEnrollmentAndAdditionRejectOffCurveKeys() public {
+        bytes32 invalid = bytes32(uint256(1));
+        vm.expectRevert(IPasskeyAccount.InvalidPublicKey.selector);
+        factory.createAccount(CREDENTIAL_ID, invalid, invalid, 0);
+
+        PasskeyAccount account = _createAccount();
+        vm.prank(address(account));
+        vm.expectRevert(IPasskeyAccount.InvalidPublicKey.selector);
+        account.addCredential(CREDENTIAL_ID_2, invalid, invalid);
+    }
+
+    function testUnprovenCredentialCannotReplaceLastProvenSigner() public {
+        PasskeyAccount account = _createAccount();
+        WebAuthnLib.WebAuthnAuth memory primary = _credentialProof(account, CREDENTIAL_ID);
+        vm.startPrank(address(account));
+        account.proveCredential(CREDENTIAL_ID, primary);
+        account.addCredential(CREDENTIAL_ID_2, PUB_KEY_X, PUB_KEY_Y);
+
+        vm.expectRevert(IPasskeyAccount.CannotRemoveLastCredential.selector);
+        account.setCredentialActive(CREDENTIAL_ID, false);
+        vm.expectRevert(IPasskeyAccount.CannotRemoveLastCredential.selector);
+        account.removeCredential(CREDENTIAL_ID);
+        vm.expectRevert(IPasskeyAccount.InvalidSignature.selector);
+        account.proveCredential(CREDENTIAL_ID_2, primary);
+        vm.stopPrank();
+    }
+
     function testAccountRemoveCredential() public {
         PasskeyAccount account = _createAccount();
 
         // Add a second credential first
         vm.prank(address(account));
         account.addCredential(CREDENTIAL_ID_2, PUB_KEY_X, PUB_KEY_Y);
+
+        WebAuthnLib.WebAuthnAuth memory proof = _credentialProof(account, CREDENTIAL_ID_2);
+        vm.prank(address(account));
+        account.proveCredential(CREDENTIAL_ID_2, proof);
 
         // Now remove the first one
         vm.prank(address(account));
@@ -423,15 +505,36 @@ contract PasskeyTest is Test {
     function testAccountSetCredentialActive() public {
         PasskeyAccount account = _createAccount();
 
-        vm.prank(address(account));
+        vm.startPrank(address(account));
+        account.addCredential(CREDENTIAL_ID_2, PUB_KEY_X, PUB_KEY_Y);
 
+        account.proveCredential(CREDENTIAL_ID_2, _credentialProof(account, CREDENTIAL_ID_2));
         vm.expectEmit(true, false, false, true);
         emit CredentialStatusChanged(CREDENTIAL_ID, false);
 
         account.setCredentialActive(CREDENTIAL_ID, false);
+        vm.stopPrank();
 
         IPasskeyAccount.PasskeyCredential memory cred = account.getCredential(CREDENTIAL_ID);
         assertFalse(cred.active);
+    }
+
+    function testAccountPreservesLastActiveCredentialWithInactiveBackup() public {
+        PasskeyAccount account = _createAccount();
+
+        vm.startPrank(address(account));
+        account.addCredential(CREDENTIAL_ID_2, PUB_KEY_X, PUB_KEY_Y);
+        account.proveCredential(CREDENTIAL_ID, _credentialProof(account, CREDENTIAL_ID));
+        account.setCredentialActive(CREDENTIAL_ID_2, false);
+
+        vm.expectRevert(IPasskeyAccount.CannotRemoveLastCredential.selector);
+        account.setCredentialActive(CREDENTIAL_ID, false);
+        vm.expectRevert(IPasskeyAccount.CannotRemoveLastCredential.selector);
+        account.removeCredential(CREDENTIAL_ID);
+
+        account.removeCredential(CREDENTIAL_ID_2);
+        vm.stopPrank();
+        assertTrue(account.getCredential(CREDENTIAL_ID).active);
     }
 
     /*════════════════════════════════════════════════════════════════════
@@ -578,7 +681,6 @@ contract PasskeyTest is Test {
     bytes32 constant REC_CRED = keccak256("recovery_credential");
 
     /// @notice Have two distinct guardians approve, staging the recovery, and return the recoveryId.
-    /// @dev The recoveryId is deterministic: keccak256(proposalId, block.timestamp) at staging.
     function _stageRecovery(PasskeyAccount account, bytes32 credId, bytes32 x, bytes32 y)
         internal
         returns (bytes32 recoveryId)
@@ -586,11 +688,175 @@ contract PasskeyTest is Test {
         vm.prank(guardianA);
         account.approveRecovery(credId, x, y);
         // Second distinct guardian approval reaches quorum and stages.
-        vm.recordLogs();
         vm.prank(guardianB);
         account.approveRecovery(credId, x, y);
-        bytes32 proposalId = account.computeRecoveryProposalId(credId, x, y);
-        recoveryId = keccak256(abi.encodePacked(proposalId, block.timestamp));
+        bytes32[] memory pending = account.getPendingRecoveryIds();
+        recoveryId = pending[pending.length - 1];
+    }
+
+    function testManagedFallbackAndReupgradeRequireFreshApprovals() public {
+        PoaManager manager = new PoaManager(address(0));
+        ImplementationRegistry registry = ImplementationRegistry(
+            address(
+                new BeaconProxy(
+                    address(new UpgradeableBeacon(address(new ImplementationRegistry()), address(this))),
+                    abi.encodeCall(ImplementationRegistry.initialize, (address(manager)))
+                )
+            )
+        );
+        manager.updateImplRegistry(address(registry));
+        manager.addContractType("PasskeyAccount", address(accountImpl));
+        PasskeyAccount account = PasskeyAccount(
+            payable(address(
+                    new BeaconProxy(
+                        manager.getBeaconById(keccak256("PasskeyAccount")),
+                        abi.encodeCall(
+                            PasskeyAccount.initialize, (address(factory), CREDENTIAL_ID, PUB_KEY_X, PUB_KEY_Y)
+                        )
+                    )
+                ))
+        );
+        vm.prank(owner);
+        factory.setPoaManager(address(manager));
+        _setupThreshold2of3(account);
+        bytes32 requestId = _stageRecovery(account, REC_CRED, CURVE_X, CURVE_Y);
+
+        PasskeyAccountRecoveryFallback fallbackImpl = new PasskeyAccountRecoveryFallback();
+        vm.expectRevert(PoaManager.UnapprovedRecoveryImplementation.selector);
+        manager.upgradeBeacon("PasskeyAccount", address(fallbackImpl), "fallback");
+        manager.adminCall(
+            address(manager), abi.encodeCall(PoaManager.approveRecoveryImplementation, (address(fallbackImpl)))
+        );
+        assertTrue(manager.approvedRecoveryCodeHash(address(fallbackImpl).codehash));
+        uint256 initialVersion = account.recoveryPolicyVersion();
+        manager.upgradeBeacon("PasskeyAccount", address(fallbackImpl), "fallback");
+        uint256 fallbackVersion = account.recoveryPolicyVersion();
+        assertGt(fallbackVersion, initialVersion);
+
+        vm.expectRevert(ImplementationRegistry.VersionExists.selector);
+        manager.upgradeBeacon("PasskeyAccount", address(accountImpl), "fallback");
+        assertEq(account.recoveryPolicyVersion(), fallbackVersion);
+        assertEq(manager.getCurrentImplementationById(keccak256("PasskeyAccount")), address(fallbackImpl));
+        assertTrue(account.getRecoveryRequest(requestId).cancelled);
+        assertEq(account.getPendingRecoveryIds().length, 0);
+
+        bytes32 proposalId = account.computeRecoveryProposalId(REC_CRED, CURVE_X, CURVE_Y);
+        vm.prank(guardianA);
+        account.approveRecovery(REC_CRED, CURVE_X, CURVE_Y);
+        assertEq(account.recoveryApprovalCount(proposalId), 1);
+
+        manager.upgradeBeacon("PasskeyAccount", address(accountImpl), "reupgrade");
+        assertGt(account.recoveryPolicyVersion(), fallbackVersion);
+        assertTrue(account.getRecoveryRequest(requestId).cancelled);
+        assertEq(account.recoveryApprovalCount(proposalId), 0);
+        bytes32 freshId = _stageRecovery(account, REC_CRED, CURVE_X, CURVE_Y);
+        assertNotEq(freshId, requestId);
+
+        manager.upgradeBeacon("PasskeyAccount", address(fallbackImpl), "fallback-again");
+        manager.upgradeBeacon("PasskeyAccount", address(accountImpl), "reupgrade-again");
+        assertTrue(account.getRecoveryRequest(freshId).cancelled);
+        assertEq(account.getPendingRecoveryIds().length, 0);
+    }
+
+    function testRegistryReplacementKeepsRecoveryVersionIncreasing() public {
+        PasskeyAccount account = _createAccountWithGuardians();
+        PoaManager manager = PoaManager(accountBeacon.owner());
+        address firstRegistry = address(new ImplementationRegistry());
+        address nextRegistry = address(new ImplementationRegistry());
+        vm.startPrank(owner);
+        manager.updateImplRegistry(firstRegistry);
+        uint256 initialVersion = account.recoveryPolicyVersion();
+        manager.updateImplRegistry(nextRegistry);
+        uint256 replacementVersion = account.recoveryPolicyVersion();
+        manager.updateImplRegistry(firstRegistry);
+        vm.stopPrank();
+
+        assertGt(replacementVersion, initialVersion);
+        assertGt(account.recoveryPolicyVersion(), replacementVersion);
+    }
+
+    function testRecoveryDisabledOnUnmanagedBeacon() public {
+        UpgradeableBeacon unmanaged = new UpgradeableBeacon(address(accountImpl), owner);
+        PasskeyAccount account = PasskeyAccount(
+            payable(address(
+                    new BeaconProxy(
+                        address(unmanaged),
+                        abi.encodeCall(
+                            PasskeyAccount.initialize, (address(factory), CREDENTIAL_ID, PUB_KEY_X, PUB_KEY_Y)
+                        )
+                    )
+                ))
+        );
+        _setupThreshold2of3(account);
+        assertEq(account.recoveryPolicyVersion(), 0);
+        assertEq(account.getPendingRecoveryIds().length, 0);
+        vm.prank(guardianA);
+        vm.expectRevert(IPasskeyAccount.RecoveryDisabled.selector);
+        account.approveRecovery(REC_CRED, CURVE_X, CURVE_Y);
+    }
+
+    function testManagerGuardsWalletPortfolioAndBeaconIdentity() public {
+        PoaManager manager = PoaManager(accountBeacon.owner());
+        PasskeyAccountRecoveryFallback fallbackImpl = new PasskeyAccountRecoveryFallback();
+        address incompatible = address(new ImplementationRegistry());
+
+        vm.expectRevert();
+        manager.approveRecoveryImplementation(address(fallbackImpl));
+
+        vm.startPrank(owner);
+        vm.expectRevert(PoaManager.UnapprovedRecoveryImplementation.selector);
+        manager.approveRecoveryImplementation(incompatible);
+        vm.expectRevert(PoaManager.UnapprovedRecoveryImplementation.selector);
+        manager.upgradeBeacon("PasskeyAccount", incompatible, "incompatible");
+        vm.expectRevert(PoaManager.ManagedBeaconTarget.selector);
+        manager.adminCall(address(accountBeacon), abi.encodeCall(accountBeacon.implementation, ()));
+        vm.stopPrank();
+
+        assertEq(accountBeacon.implementation(), address(accountImpl));
+        assertEq(accountBeacon.owner(), address(manager));
+    }
+
+    function testOversizedLegacyRecoveryDelayIsCapped() public {
+        PasskeyAccount account = _createAccountWithGuardians();
+        vm.prank(address(account));
+        vm.expectRevert(PasskeyAccount.RecoveryDelayTooLong.selector);
+        account.setRecoveryDelay(type(uint48).max);
+
+        // The legacy guardian and delay share the fourth slot of the wallet namespace.
+        bytes32 delaySlot = bytes32(uint256(keccak256("poa.passkeyaccount.storage")) + 3);
+        vm.store(address(account), delaySlot, bytes32(uint256(type(uint48).max) << 160));
+
+        assertEq(account.recoveryDelay(), account.MAX_RECOVERY_DELAY());
+        bytes32 requestId = _stageRecovery(account, REC_CRED, CURVE_X, CURVE_Y);
+        assertEq(account.getRecoveryRequest(requestId).executeAfter, block.timestamp + account.MAX_RECOVERY_DELAY());
+    }
+
+    function testGuardianRemovalStartsFreshApprovalAccounting() public {
+        PasskeyAccount account = _createAccountWithGuardians();
+        bytes32 proposalId = account.computeRecoveryProposalId(REC_CRED, CURVE_X, CURVE_Y);
+        vm.prank(guardianA);
+        account.approveRecovery(REC_CRED, CURVE_X, CURVE_Y);
+        assertEq(account.recoveryApprovalCount(proposalId), 1);
+
+        uint256 previousVersion = account.recoveryPolicyVersion();
+        vm.prank(address(account));
+        account.removeGuardian(guardianA);
+
+        assertEq(account.recoveryPolicyVersion(), previousVersion + 1);
+        assertEq(account.recoveryApprovalCount(proposalId), 0);
+        assertFalse(account.hasApprovedRecovery(proposalId, guardianA));
+    }
+
+    function testRecoveryPolicyChangeClearsPendingList() public {
+        PasskeyAccount account = _createAccountWithGuardians();
+        bytes32 requestId = _stageRecovery(account, REC_CRED, CURVE_X, CURVE_Y);
+        assertEq(account.getPendingRecoveryIds()[0], requestId);
+
+        vm.prank(address(account));
+        account.setRecoveryDelay(2 days);
+
+        assertEq(account.getPendingRecoveryIds().length, 0);
+        assertTrue(account.getRecoveryRequest(requestId).cancelled);
     }
 
     function testApproveRecoveryDisabledWhenNoGuardians() public {
@@ -634,14 +900,7 @@ contract PasskeyTest is Test {
         assertEq(account.recoveryApprovalCount(proposalId), 1);
 
         // No recovery request exists yet: the deterministic recoveryId is not staged.
-        bytes32 wouldBeId = keccak256(abi.encodePacked(proposalId, block.timestamp));
-        IPasskeyAccount.RecoveryRequest memory req = account.getRecoveryRequest(wouldBeId);
-        assertEq(req.executeAfter, 0, "single approval must not stage recovery");
-
-        // Attempting to complete reverts (nothing pending).
-        vm.warp(block.timestamp + 7 days + 1);
-        vm.expectRevert(IPasskeyAccount.RecoveryNotPending.selector);
-        account.completeRecovery(wouldBeId);
+        assertEq(account.getPendingRecoveryIds().length, 0);
     }
 
     /// @notice H-04 CORE: a guardian cannot approve twice to fake quorum.

@@ -66,6 +66,9 @@ interface IPasskeyAccount {
     /// @notice Emitted when the recovery threshold (M in M-of-N) is updated
     event RecoveryThresholdUpdated(uint256 oldThreshold, uint256 newThreshold);
 
+    /// @notice Emitted when a policy change invalidates outstanding approvals and staged recoveries
+    event RecoveryPolicyVersionChanged(uint256 indexed version);
+
     /// @notice Emitted when a guardian approves a pending recovery proposal
     event RecoveryApproved(bytes32 indexed proposalId, address indexed guardian, uint256 approvals);
 
@@ -136,7 +139,7 @@ interface IPasskeyAccount {
     /// @notice Thrown when max credentials is reached
     error MaxCredentialsReached();
 
-    /// @notice Thrown when trying to remove the last credential
+    /// @notice Thrown when trying to remove or deactivate the last active credential
     error CannotRemoveLastCredential();
 
     /// @notice Thrown when recovery is already pending
@@ -222,8 +225,14 @@ interface IPasskeyAccount {
      */
     function recoveryDelay() external view returns (uint48 delay);
 
+    /// @notice Get the current recovery policy version
+    function recoveryPolicyVersion() external view returns (uint256);
+
+    /// @notice List all staged requests under the current policy that can be cancelled or completed
+    function getPendingRecoveryIds() external view returns (bytes32[] memory);
+
     /**
-     * @notice Get a pending recovery request
+     * @notice Get a recovery request. Invalidated requests are reported as cancelled.
      * @param recoveryId The recovery request ID
      * @return request The recovery request
      */
@@ -249,7 +258,7 @@ interface IPasskeyAccount {
     /**
      * @notice Remove a passkey credential
      * @param credentialId The credential to remove
-     * @dev Only callable via UserOp, cannot remove last credential
+     * @dev Only callable via UserOp, cannot remove last active credential
      */
     function removeCredential(bytes32 credentialId) external;
 
@@ -257,6 +266,7 @@ interface IPasskeyAccount {
      * @notice Set credential active status
      * @param credentialId The credential to update
      * @param active Whether the credential should be active
+     * @dev Cannot deactivate the last active credential
      */
     function setCredentialActive(bytes32 credentialId, bool active) external;
 

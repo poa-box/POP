@@ -169,12 +169,12 @@ contract PaymasterHubClaimSubjectTest is Test {
         PaymasterHub.Budget memory b = hub.getBudget(ORG, _subjectKey(claimTarget));
         assertEq(uint256(b.usedInEpoch), MAX_COST, "maxCost reserved in claim budget");
 
-        // postOp settles at actual cost.
+        // postOp includes callback overhead and the v0.7 penalty bound.
         uint256 actual = MAX_COST / 4;
         vm.prank(address(entryPoint));
         hub.postOp(IPaymaster.PostOpMode.opSucceeded, context, actual, 1);
         b = hub.getBudget(ORG, _subjectKey(claimTarget));
-        assertEq(uint256(b.usedInEpoch), actual, "budget adjusted to actual cost in postOp");
+        assertEq(uint256(b.usedInEpoch), actual + 130_000, "budget adjusted to bounded billable cost");
     }
 
     function testClaimBudgetIsIsolatedFromHatSubjects() public {
