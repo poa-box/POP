@@ -23,3 +23,63 @@ The older per-step scripts now require the matching ABI-encoded manifest at REVI
 Hub, Satellite, SwitchableBeacon and ProtocolTimelock are standalone contracts. Updating a global implementation cannot retrofit these contracts. Migrate the home manager and each local manager to matching reviewed wrappers through the current owners. New receivers accept only wire format 0x82. Quiesce the old route and reconcile pending messages and versions before replacing recipients. The new Hub refuses the old broadcast selectors. Selective repairs require an explicit dispatchReviewed destination and expiry. Receivers require consecutive sequences per module or admin target. To discard an expired command, governance approves skipExpired with the original envelope. The Hub checks its previously dispatched digest and expiry, and the receiver must confirm the skip before applying the next sequence. Never redispatch an obsolete manifest as a fresh command.
 
 Existing executor proxies continue to use their original local beacon. An existing switchable beacon's code cannot be replaced in place. Fresh switchable beacons accept mirror roots with the initially approved beacon runtime and verify implementation resolution after a mode change. Pin a reviewed implementation, enforce a policy disallowing recursive mirrors and move downstream privileges to a fresh verified controller if the old arrangement cannot provide the intended custody. Historical scripts and version labels alone do not attest deployed state.
+
+## Existing Poa organization on Arbitrum
+
+The existing home Hub is `0xB72840B343654eAfb2CFf7acC4Fc6b59E6c3CC71`. The release wallet nominated the Poa Executor on March 30, 2026 UTC. The wallet retains the Hub's owner permissions until its nominee accepts. The Gnosis satellite and the two CREATE3 deployers have separate owners. [Original nomination transaction](https://arbiscan.io/tx/0xb3fadae3d36ba6de0f2e8200f641eb3ac57e382470bad564ac3d7f336c4be6be)
+
+Inspect the current Arbitrum Hub owner and nominee at any time.
+
+```bash
+export FOUNDRY_PROFILE=production
+H=script/deploy/SuccessorHubHandoff.s.sol:SuccessorHubHandoff
+forge script "$H" --sig 'status()' --rpc-url arbitrum
+```
+
+To rehearse the future cutover and handoff today, run the following keyless model against the December 10 snapshots. It creates two private forks, stages replacement wrappers, applies the six custody calls, exercises the cross-chain wrapper and runs the Poa ballot and timelock. The three previously undelivered legacy messages are a separate production prerequisite. The model advances fork time and never settles those live messages.
+
+```bash
+export FOUNDRY_PROFILE=production
+ROUTE_HOME_BLOCK=532188506 ROUTE_REMOTE_BLOCK=49724605 \
+  ROUTE_HOME_RPC="${ARBITRUM_ARCHIVE:-https://arbitrum.gateway.tenderly.co}" \
+  ROUTE_REMOTE_RPC="${GNOSIS_ARCHIVE:-https://gnosis.gateway.tenderly.co}" \
+  forge script script/deploy/SuccessorHubHandoff.s.sol:ModelSuccessorHubHandoff
+```
+
+### After the reviewed route migration
+
+Use the [route migration procedure](../upgrades/LIVE-UPGRADE-REHEARSAL.md#arbitrum-to-gnosis-wrapper-replacement) to reconcile the legacy queue and migrate both managers. Every handoff action checks both canonical managers on-chain, the old wrappers' paused state, the replacement wrappers' compiled runtimes and their connection to each other. The existing legacy Hub fails this check. Voting activation and the DCP proposals are separate operations.
+
+For this existing organization, the replacement home Hub's owner will be `PoaArbitrumHubTimelock`. Its sole proposer and canceller is the Poa Executor at `0xB1ff2Bd0231770ccc91801aa1fae4b3226E1fE41`. Both scheduling an upgrade and cancelling it require the appropriate Poa governance call. Any account can execute an already approved operation between its ready time and seven days afterward. The controller has a fixed minimum delay of two days by default. Keep enough time in that window for a cancellation ballot under the organization's policy. The Gnosis satellite's local owner can still administer its local manager directly. Its owner and pending owner are printed by `inspect()` and `verify()`. CREATE3 deployment rights are also separate from this home Hub handoff.
+
+The commands below discover the actual deployed replacements and deploy the controller deterministically. They use the normal release wallet from the workspace signing environment. `HOME_GNOSIS_RPC` can point at your trusted Gnosis endpoint for the read-only successor check. Optional `HOME_DELAY` is the controller's fixed delay in seconds; choose it before preparing the controller and keep it unchanged throughout the handoff. `HOME_VOTE_MINUTES` defaults to the greater of 10 minutes and the governor's configured minimum. Use the same production compiler build for every phase.
+
+```bash
+export FOUNDRY_PROFILE=production
+H=script/deploy/SuccessorHubHandoff.s.sol:SuccessorHubHandoff
+SIM=script/deploy/SuccessorHubHandoff.s.sol:SimSuccessorHubHandoff
+
+# Rehearse the deployed replacement on a fork. It advances only fork time.
+forge script "$SIM" --rpc-url arbitrum
+
+# Deploy the controller and nominate it; the incumbent remains owner for now.
+forge script "$H" --sig 'prepare()' --rpc-url arbitrum --broadcast --slow
+
+# Create the binding ballot, then vote with the release member.
+forge script "$H" --sig 'propose()' --rpc-url arbitrum --broadcast --slow
+forge script "$H" --sig 'inspect()' --rpc-url arbitrum
+forge script "$H" --sig 'approve()' --rpc-url arbitrum --broadcast --slow
+
+# Once voting ends and any configured org review delay passes, queue the approved acceptance.
+forge script "$H" --sig 'schedule()' --rpc-url arbitrum --broadcast --slow
+
+# After the printed ready time, within the controller's seven-day execution window:
+forge script "$H" --sig 'accept()' --rpc-url arbitrum --broadcast --slow
+forge script "$H" --sig 'verify()' --rpc-url arbitrum
+```
+
+The approval and scheduling commands find the mined proposal by its full acceptance operation, including the successor, timelock policy, checked route state and round. Other eligible members can vote manually on that proposal. Each step can be rerun after confirming its receipt. A rejected or cancelled handoff, or an acceptance whose seven-day execution window has expired, requires a fresh decision. After reviewing the earlier outcome, increment `HOME_HANDOFF_ROUND` and repeat from `propose()`; changing this variable creates a different operation. Keep the selected round through final verification.
+
+Acceptance checks the Hub's nominee, owner, route entry and canonical manager owner. In the same transaction the controller exercises the Hub's owner-only `setPaused(false)` while preserving the live route. For subsequent protocol upgrades, supply the **successor** address as `HUB`, build the reviewed multi-chain manifest, and use `PrepareReviewedRelease` as described under “Remote changes.” Scripts pinned to the retired Hub or requiring the release wallet to own the active Hub cannot authorize new upgrades after the handoff.
+
+At Arbitrum block 532188506 the Executor had a zero owner, no pending caller change and the Poa governor as its only caller. The governor had a zero config admin and the Executor as its governance authority. Both physical beacons were owned by the Executor with no pending owner, following canonical roots owned by the Arbitrum manager. The membership authority reported that same Executor and followed its manager-owned root. The handoff checks these relationships against the reviewed governor v15, Executor v7 and MembershipAuthority v2. A changed implementation or custody arrangement requires a fresh review before using these scripts. Community membership and voting privileges continue to follow Poa’s own organization policy.

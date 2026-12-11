@@ -115,6 +115,8 @@ For Gnosis staging, set `ROUTE_NEW_HOME` to the deployed home candidate and `ROU
 forge script "$route:StageProtocolRoute" --fork-url "$ROUTE_REMOTE_RPC" --fork-block-number "$ROUTE_REMOTE_BLOCK"
 ```
 
+When staging is authorized, Forge uses the existing release signer on `--broadcast`. Before retrying a constructor, read its successful creation receipt from `broadcast/UpgradeProtocolRoute.s.sol/42161/run-latest.json` or `broadcast/UpgradeProtocolRoute.s.sol/100/run-latest.json`, check the mined `contractAddress`, and export it as `ROUTE_NEW_HOME` or `ROUTE_NEW_REMOTE` respectively. With that address the script verifies and reuses the deployment. An unset address requests a new deployment.
+
 On local forks the ceremony paused the old home and receiver, transferred custody of each existing PoaManager to its new wrapper, registered the new receiver and preserved the home Executor nomination. A benign reviewed command was dispatched through the actual source mailbox. The rehearsal checked its digest, passed the exact bytes through the destination's mailbox interface using local impersonation, then verified the applied sequence. Only a destination receipt on the real network can establish relayer and ISM delivery.
 
 **The live route cannot pass the queue check at these snapshots.** Of 71 dispatches, 68 had matching successful destination receipts. Gnosis still reported three undelivered IDs. The original QuickJoin v2 and OrgDeployer v2 candidates had no Gnosis code at the pinned block. ZkEmailInvites already had a registered type. Replaying these messages to clear a counter could change or conflict with current state. Any decision to permanently retire them requires a separate reviewed disposition.
@@ -150,5 +152,7 @@ After a successful freeze and full delivery, review the inventory and its SHA-25
 ```sh
 forge script "$route:PrepareProtocolRoute" --sig 'run(string,bytes32)' "$queue" "$REVIEWED_QUEUE_SHA256"
 ```
+
+The six returned calls are unsigned and span two chains. Each needs its own submission and successful receipt in the indicated order. The 68-of-71 delivery inventory cannot produce a production signing package.
 
 The calls repeat the home pause, pause the Gnosis receiver, transfer the Gnosis manager, register the new receiver, reproduce the Poa Executor nomination and transfer the home manager last. Separate chains cannot switch atomically. Verify each successful receipt before the next dependent call. If interrupted, keep both routes quiescent and inventory completed steps before preparing a continuation. Recheck the final root owners, both manager pointers, receiver identity, legacy balances, pending owners and the new destination receipt before using the route for a protocol change.
