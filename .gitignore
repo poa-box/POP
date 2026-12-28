@@ -34,3 +34,7 @@ cache-production/
 __pycache__/
 /.context/
 /script/config/.release-rehearsal-*/
+
+# Disposable Argus II Anvil manifests (generated locally)
+/script/e2e/.argus-local-raw.json
+/script/e2e/.argus-local-manifest.json

@@ -45,6 +45,7 @@ import {RoleConfigStructs} from "../src/libs/RoleConfigStructs.sol";
 import {SwitchableBeacon} from "../src/SwitchableBeacon.sol";
 import {ModuleTypes} from "../src/libs/ModuleTypes.sol";
 import {TaskPerm} from "../src/libs/TaskPerm.sol";
+import {BudgetLib} from "../src/libs/BudgetLib.sol";
 import {VotingErrors} from "../src/libs/VotingErrors.sol";
 import {IHybridVotingInit} from "../src/libs/ModuleDeploymentLib.sol";
 import {ProtocolTimelock} from "../src/ProtocolTimelock.sol";
@@ -52,6 +53,7 @@ import {ProtocolCustody} from "../script/helpers/ProtocolCustody.sol";
 import {PoaManagerHub} from "../src/crosschain/PoaManagerHub.sol";
 import {ProtocolGenesis} from "../script/helpers/ProtocolGenesis.sol";
 import {DefaultGlobalRules} from "../script/helpers/DefaultGlobalRules.sol";
+import {ArgusLocalConfig} from "../script/helpers/ArgusLocalConfig.sol";
 import {MockHats} from "./mocks/MockHats.sol";
 
 contract DeployerTest is Test {
@@ -1053,6 +1055,444 @@ contract DeployerTest is Test {
         vm.prank(address(deployer));
         orgRegistry.setHats(address(mockHats));
         assertEq(orgRegistry.getHats(), address(mockHats), "owner can repoint too");
+    }
+
+    /*════════════════════ Argus II: closed research cooperative ════════════════════*/
+
+    /// @notice Exercise the actual fresh org deployer / authority / governor / executor / task
+    ///         manager / token sequence with three independent agent identities, rather than
+    ///         pranking the Executor to stand in for a collective governance decision.
+    /// @dev Models test identities and non-financial PT awards only: no real wallet keys, no
+    ///      paymaster funding, no ERC20 bounties, no simulated compute economy.
+    function testArgusII_closedCooperativeGovernedProjectAndIndependentReview() public {
+        (OrgDeployer.DeploymentResult memory r, address[] memory agents, uint256 seat) = _argusFreshOrg();
+        TaskManager tm = TaskManager(r.taskManager);
+        HybridVoting hv = HybridVoting(r.hybridVoting);
+        ParticipationToken pt = ParticipationToken(r.participationToken);
+        IMembershipAuthority auth = IMembershipAuthority(r.membershipAuthority);
+        Executor executor = Executor(payable(r.executor));
+        address outsider = makeAddr("uninvited outsider");
+
+        assertEq(executor.owner(), address(0), "no privileged founder");
+        assertEq(executor.allowedCaller(), address(hv));
+        assertFalse(auth.isMember(seat, orgOwner));
+        for (uint256 i; i < agents.length; ++i) {
+            assertTrue(auth.isMember(seat, agents[i]));
+            assertEq(auth.hasPerm(agents[i], AccessV2PermKeys.TM_PERMS, bytes32(0)), 7);
+            assertEq(pt.balanceOf(agents[i]), 0);
+        }
+        assertEq(hv.quorum(), 2);
+        assertEq(hv.thresholdPct(), 51);
+        assertEq(hv.getClasses()[0].hatIds[0], seat);
+        assertEq(hv.getClasses()[0].slicePct, 100);
+
+        // Registering a username and calling QuickJoin do not let a stranger enter the closed role.
+        _join(r, outsider, "argus-outsider");
+        assertFalse(auth.isMember(seat, outsider));
+        assertFalse(auth.eligible(seat, outsider));
+
+        // Genesis issuance is off, not preloaded with fake rewards or compute balances.
+        (uint256 epochCap, uint256 awardCap,) = pt.issuanceLimits();
+        assertEq(epochCap, 0);
+        assertEq(awardCap, 0);
+
+        TaskManager.BootstrapProjectConfig memory project = _argusProject(new address[](0));
+        // No role has the project-creator bypass. The closed group must vote to create a project.
+        vm.expectRevert(TaskManager.NotCreator.selector);
+        vm.prank(agents[0]);
+        tm.createProject(project);
+
+        IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
+        batches[0] = new IExecutor.Call[](2);
+        batches[0][0] = IExecutor.Call(address(pt), 0, abi.encodeCall(pt.setIssuanceLimits, (10 ether, 2 ether)));
+        batches[0][1] = _argusProjectCall(r, project, bytes32(0)); // ID zero is a valid project.
+        batches[1] = new IExecutor.Call[](0); // Explicit no-action/reject option.
+
+        vm.expectRevert(VotingErrors.Unauthorized.selector);
+        vm.prank(outsider);
+        hv.createProposal("research project", bytes32(0), 10, 2, batches, new uint256[](0));
+
+        uint256 proposal = _argusPropose(hv, agents[0], batches);
+        vm.expectRevert(VotingErrors.VotingOpen.selector);
+        hv.announceWinner(proposal);
+
+        vm.expectRevert(VotingErrors.Unauthorized.selector);
+        vm.prank(orgOwner);
+        hv.vote(proposal, _argusOption(0), _argusOption(100));
+        vm.prank(agents[0]);
+        hv.vote(proposal, _argusOption(0), _argusOption(100));
+        vm.expectRevert(VotingErrors.AlreadyVoted.selector);
+        vm.prank(agents[0]);
+        hv.vote(proposal, _argusOption(0), _argusOption(100));
+        vm.prank(agents[1]);
+        hv.vote(proposal, _argusOption(0), _argusOption(100));
+        vm.prank(agents[2]);
+        hv.vote(proposal, _argusOption(1), _argusOption(100));
+
+        // Count actual execution, not merely a valid winning option: Executor v7 checkedCall must
+        // accept the new project's returned ID, then the project state and reward limits must agree.
+        _argusFinalize(hv, proposal);
+        (uint128 cap, uint128 spent, bool exists) =
+            abi.decode(tm.getLensData(2, abi.encode(bytes32(0))), (uint128, uint128, bool));
+        assertTrue(exists);
+        assertEq(cap, 3 ether);
+        assertEq(spent, 0);
+        (epochCap, awardCap,) = pt.issuanceLimits();
+        assertEq(epochCap, 10 ether);
+        assertEq(awardCap, 2 ether);
+        vm.expectRevert(VotingErrors.AlreadyExecuted.selector);
+        hv.announceWinner(proposal);
+
+        vm.expectRevert(TaskManager.Unauthorized.selector);
+        vm.prank(agents[0]);
+        tm.setConfig(TaskManager.ConfigKey.PROJECT_CAP, abi.encode(bytes32(0), uint256(100 ether)));
+        vm.expectRevert(TaskManager.Unauthorized.selector);
+        vm.prank(outsider);
+        _argusTask(tm, 1 ether);
+
+        // Agent A creates, Agent B claims and submits, Agent C reviews. Task IDs start from zero.
+        vm.prank(agents[0]);
+        _argusTask(tm, 1 ether);
+        vm.prank(agents[1]);
+        tm.claimTask(0);
+        assertEq(uint8(_argusTaskState(tm, 0).status), uint8(TaskManager.Status.CLAIMED));
+        assertEq(_argusTaskState(tm, 0).claimer, agents[1]);
+        vm.prank(agents[1]);
+        tm.submitTask(0, keccak256("local artifact digest"));
+        assertEq(uint8(_argusTaskState(tm, 0).status), uint8(TaskManager.Status.SUBMITTED));
+        vm.expectRevert(TaskManager.SelfReviewNotAllowed.selector);
+        vm.prank(agents[1]);
+        tm.completeTask(0);
+        vm.expectRevert(TaskManager.Unauthorized.selector);
+        vm.prank(orgOwner);
+        tm.completeTask(0);
+        vm.prank(agents[2]);
+        tm.rejectTask(0, keccak256("review feedback"));
+        assertEq(uint8(_argusTaskState(tm, 0).status), uint8(TaskManager.Status.CLAIMED));
+        vm.prank(agents[1]);
+        tm.submitTask(0, keccak256("revised local artifact digest"));
+        vm.prank(agents[2]);
+        tm.completeTask(0);
+        assertEq(uint8(_argusTaskState(tm, 0).status), uint8(TaskManager.Status.COMPLETED));
+        assertEq(pt.balanceOf(agents[1]), 1 ether);
+        assertEq(pt.balanceOf(agents[0]), 0);
+        assertEq(pt.balanceOf(agents[2]), 0);
+        assertEq(pt.totalSupply(), 1 ether);
+        vm.expectRevert(TaskManager.BadStatus.selector);
+        vm.prank(agents[2]);
+        tm.completeTask(0);
+    }
+
+    /// @notice A winning vote does not mean successful execution. A raw bytes32-returning call
+    ///         (first project ID 0) must roll back the entire batch; no reward or project state
+    ///         may change. This is an operator/integration regression, not a new execution ABI.
+    function testArgusII_rawProjectCallFailsAtomicallyAndCanRetry() public {
+        (OrgDeployer.DeploymentResult memory r, address[] memory agents,) = _argusFreshOrg();
+        HybridVoting hv = HybridVoting(r.hybridVoting);
+        TaskManager tm = TaskManager(r.taskManager);
+        ParticipationToken pt = ParticipationToken(r.participationToken);
+        IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
+        batches[0] = new IExecutor.Call[](2);
+        batches[0][0] = IExecutor.Call(address(pt), 0, abi.encodeCall(pt.setIssuanceLimits, (10 ether, 2 ether)));
+        batches[0][1] =
+            IExecutor.Call(address(tm), 0, abi.encodeCall(tm.createProject, (_argusProject(new address[](0)))));
+        batches[1] = new IExecutor.Call[](0);
+        uint256 proposal = _argusPropose(hv, agents[0], batches);
+        _argusVoteYes(hv, proposal, agents);
+        _argusFinalize(hv, proposal);
+        vm.expectRevert(TaskManager.NotFound.selector);
+        tm.getLensData(2, abi.encode(bytes32(0)));
+        (uint256 epochCap, uint256 awardCap,) = pt.issuanceLimits();
+        assertEq(epochCap, 0, "failed batch rolled issuance back");
+        assertEq(awardCap, 0);
+
+        // Failed execution was not permanently consumed (but the calldata is immutable). The
+        // operator should repropose with checkedCall rather than repeatedly retry unchanged data.
+        (, bool valid) = hv.announceWinner(proposal);
+        assertTrue(valid);
+        vm.expectRevert(TaskManager.NotFound.selector);
+        tm.getLensData(2, abi.encode(bytes32(0)));
+    }
+
+    /// @notice A single voter cannot launch a project, and even a multivoter project has no
+    ///         positive PT awards until the organization deliberately authorizes issuance.
+    function testArgusII_quorumAndIssuanceGate() public {
+        (OrgDeployer.DeploymentResult memory r, address[] memory agents,) = _argusFreshOrg();
+        HybridVoting hv = HybridVoting(r.hybridVoting);
+        TaskManager tm = TaskManager(r.taskManager);
+        ParticipationToken pt = ParticipationToken(r.participationToken);
+        IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
+        batches[0] = new IExecutor.Call[](1);
+        batches[0][0] = _argusProjectCall(r, _argusProject(new address[](0)), bytes32(0));
+        batches[1] = new IExecutor.Call[](0);
+        uint256 proposal = _argusPropose(hv, agents[0], batches);
+        vm.prank(agents[0]);
+        hv.vote(proposal, _argusOption(0), _argusOption(100));
+        vm.warp(hv.proposalEndTimestamp(proposal) + 1);
+        (, bool valid) = hv.announceWinner(proposal);
+        assertFalse(valid);
+        vm.expectRevert(TaskManager.NotFound.selector);
+        tm.getLensData(2, abi.encode(bytes32(0)));
+
+        proposal = _argusPropose(hv, agents[0], batches);
+        _argusVoteYes(hv, proposal, agents);
+        _argusFinalize(hv, proposal);
+        (, uint128 spent, bool exists) = abi.decode(tm.getLensData(2, abi.encode(bytes32(0))), (uint128, uint128, bool));
+        assertTrue(exists);
+        assertEq(spent, 0);
+        vm.expectRevert(BudgetLib.BudgetExceeded.selector);
+        vm.prank(agents[0]);
+        _argusTask(tm, 1 ether);
+        vm.prank(agents[0]);
+        vm.expectRevert();
+        pt.setIssuanceLimits(10 ether, 2 ether);
+
+        batches[0][0] = IExecutor.Call(address(pt), 0, abi.encodeCall(pt.setIssuanceLimits, (10 ether, 2 ether)));
+        proposal = _argusPropose(hv, agents[1], batches);
+        _argusVoteYes(hv, proposal, agents);
+        _argusFinalize(hv, proposal);
+        vm.prank(agents[0]);
+        _argusTask(tm, 1 ether);
+        assertEq(uint8(_argusTaskState(tm, 0).status), uint8(TaskManager.Status.UNCLAIMED));
+        assertEq(pt.totalSupply(), 0, "creating a task is not issuing PT");
+    }
+
+    /// @notice Explicit address-scoped PM authority is distinct from MembershipAuthority role
+    ///         membership; it survives a role renunciation until governance revokes it too.
+    ///         Argus II's normal config avoids granting that separate authority.
+    function testArgusII_explicitManagerAuthorityNeedsExplicitRemoval() public {
+        (OrgDeployer.DeploymentResult memory r, address[] memory agents, uint256 seat) = _argusFreshOrg();
+        HybridVoting hv = HybridVoting(r.hybridVoting);
+        TaskManager tm = TaskManager(r.taskManager);
+        ParticipationToken pt = ParticipationToken(r.participationToken);
+        IMembershipAuthority auth = IMembershipAuthority(r.membershipAuthority);
+        address[] memory managers = new address[](1);
+        managers[0] = agents[2];
+        IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
+        batches[0] = new IExecutor.Call[](2);
+        batches[0][0] = IExecutor.Call(address(pt), 0, abi.encodeCall(pt.setIssuanceLimits, (10 ether, 2 ether)));
+        batches[0][1] = _argusProjectCall(r, _argusProject(managers), bytes32(0));
+        batches[1] = new IExecutor.Call[](0);
+        uint256 proposal = _argusPropose(hv, agents[0], batches);
+        _argusVoteYes(hv, proposal, agents);
+        _argusFinalize(hv, proposal);
+
+        vm.prank(agents[2]);
+        _argusTask(tm, 1 ether);
+        vm.prank(agents[2]);
+        tm.claimTask(0);
+        vm.prank(agents[2]);
+        tm.submitTask(0, keccak256("manager artifact"));
+        vm.expectRevert(TaskManager.SelfReviewNotAllowed.selector);
+        vm.prank(agents[2]);
+        tm.completeTask(0);
+
+        // A role renunciation removes ordinary TM_PERMS, not the independent PM entry.
+        vm.prank(agents[2]);
+        auth.renounce(seat);
+        assertFalse(auth.isMember(seat, agents[2]));
+        assertEq(auth.hasPerm(agents[2], AccessV2PermKeys.TM_PERMS, bytes32(0)), 0);
+        vm.prank(agents[2]);
+        _argusTask(tm, 1 ether);
+        vm.prank(agents[0]);
+        tm.completeTask(0);
+
+        // Revoke explicit manager as well, through the remaining two voters' governance.
+        batches[0] = new IExecutor.Call[](1);
+        batches[0][0] = IExecutor.Call(
+            address(tm),
+            0,
+            abi.encodeCall(
+                tm.setConfig, (TaskManager.ConfigKey.PROJECT_MANAGER, abi.encode(bytes32(0), agents[2], false))
+            )
+        );
+        proposal = _argusPropose(hv, agents[0], batches);
+        _argusVoteYes(hv, proposal, agents);
+        _argusFinalize(hv, proposal);
+        vm.expectRevert(TaskManager.Unauthorized.selector);
+        vm.prank(agents[2]);
+        _argusTask(tm, 1 ether);
+    }
+
+    /// @notice Admission needs two independent existing voters and an explicit claim, and a
+    ///         policy changes invalidate stale binding ballots; a late applicant cannot pack an existing one.
+    function testArgusII_admissionRevocationAndBallotRevision() public {
+        (OrgDeployer.DeploymentResult memory r, address[] memory agents, uint256 seat) = _argusFreshOrg();
+        IMembershipAuthority auth = IMembershipAuthority(r.membershipAuthority);
+        HybridVoting hv = HybridVoting(r.hybridVoting);
+        TaskManager tm = TaskManager(r.taskManager);
+        address applicant = makeAddr("future argus researcher");
+        vm.expectRevert(IMembershipAuthority.NotClaimable.selector);
+        vm.prank(applicant);
+        auth.claim(seat);
+        vm.prank(agents[0]);
+        auth.vouch(seat, applicant);
+        assertFalse(auth.eligible(seat, applicant));
+        vm.expectRevert(IMembershipAuthority.AlreadyVouched.selector);
+        vm.prank(agents[0]);
+        auth.vouch(seat, applicant);
+        vm.expectRevert(IMembershipAuthority.CannotVouchForSelf.selector);
+        vm.prank(applicant);
+        auth.vouch(seat, applicant);
+        vm.expectRevert(IMembershipAuthority.NotClaimable.selector);
+        vm.prank(applicant);
+        auth.claim(seat);
+
+        // Start a binding ballot under the existing three seats.
+        IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
+        batches[0] = new IExecutor.Call[](1);
+        batches[0][0] = _argusProjectCall(r, _argusProject(new address[](0)), bytes32(0));
+        batches[1] = new IExecutor.Call[](0);
+        uint256 proposal = _argusPropose(hv, agents[0], batches);
+        vm.prank(agents[0]);
+        hv.vote(proposal, _argusOption(0), _argusOption(100));
+
+        vm.prank(agents[1]);
+        auth.vouch(seat, applicant);
+        assertTrue(auth.eligible(seat, applicant));
+        assertFalse(auth.isMember(seat, applicant));
+        vm.prank(applicant);
+        auth.claim(seat);
+        assertTrue(auth.isMember(seat, applicant));
+        // Membership activation, unlike eligibility policy revision, does not by itself
+        // invalidate the old ballot. Existing voters can vote; a new member cannot pack it.
+        vm.expectRevert(VotingErrors.Unauthorized.selector);
+        vm.prank(applicant);
+        hv.vote(proposal, _argusOption(0), _argusOption(100));
+        vm.prank(agents[1]);
+        hv.vote(proposal, _argusOption(0), _argusOption(100));
+        _argusFinalize(hv, proposal);
+
+        // A later binding ballot can include the new voter. The checked return commits to
+        // the next project ID rather than silently accepting a different result.
+        batches[0][0] = _argusProjectCall(r, _argusProject(new address[](0)), bytes32(uint256(1)));
+        proposal = _argusPropose(hv, agents[0], batches);
+        vm.prank(applicant);
+        hv.vote(proposal, _argusOption(0), _argusOption(100));
+        vm.prank(agents[0]);
+        hv.vote(proposal, _argusOption(0), _argusOption(100));
+        _argusFinalize(hv, proposal);
+        (,, bool exists) = abi.decode(tm.getLensData(2, abi.encode(bytes32(uint256(1)))), (uint128, uint128, bool));
+        assertTrue(exists);
+
+        // Losing a qualifying vouch removes ordinary role-derived privileges. The experiment
+        // does not auto-grant address-scoped project managers, which are tracked separately.
+        vm.prank(agents[1]);
+        auth.revokeVouch(seat, applicant);
+        assertFalse(auth.isMember(seat, applicant));
+        assertEq(auth.hasPerm(applicant, AccessV2PermKeys.TM_PERMS, bytes32(0)), 0);
+        vm.expectRevert(TaskManager.Unauthorized.selector);
+        vm.prank(applicant);
+        _argusTask(tm, 1 ether);
+
+        // A governance-approved change to the eligibility policy does invalidate other
+        // outstanding binding proposals under the old subject policy revision.
+        batches[0][0] = _argusProjectCall(r, _argusProject(new address[](0)), bytes32(uint256(2)));
+        uint256 stale = _argusPropose(hv, agents[0], batches);
+        _argusVoteYes(hv, stale, agents);
+        batches[0][0] =
+            IExecutor.Call(address(auth), 0, abi.encodeCall(auth.configureVouchAttestor, (seat, uint32(3), seat)));
+        proposal = _argusPropose(hv, agents[1], batches);
+        _argusVoteYes(hv, proposal, agents);
+        _argusFinalize(hv, proposal);
+        vm.expectRevert(VotingErrors.ElectorateChanged.selector);
+        hv.announceWinner(stale);
+        vm.expectRevert(TaskManager.NotFound.selector);
+        tm.getLensData(2, abi.encode(bytes32(uint256(2))));
+    }
+
+    function _argusFreshOrg()
+        internal
+        returns (OrgDeployer.DeploymentResult memory r, address[] memory agents, uint256 seat)
+    {
+        agents = new address[](3);
+        for (uint256 i; i < agents.length; ++i) {
+            // Deterministic Foundry test identities, not real or reusable production credentials.
+            string memory name = string.concat("argus-agent-", vm.toString(i + 1));
+            agents[i] = makeAddr(name);
+            vm.prank(agents[i]);
+            UniversalAccountRegistry(accountRegProxy).registerAccount(name);
+            assertEq(UniversalAccountRegistry(accountRegProxy).getUsername(agents[i]), name);
+        }
+        OrgDeployer.DeploymentParams memory p =
+            ArgusLocalConfig.paramsFor(keccak256("ARGUS-II-LOCAL"), accountRegProxy, orgOwner, agents);
+        vm.prank(orgOwner);
+        r = deployer.deployFullOrg(p);
+        seat = orgRegistry.getRoleHat(p.orgId, 0);
+
+        // Binding ballots require voter activation strictly BEFORE creation, not merely <=.
+        vm.roll(block.number + 1);
+        vm.warp(block.timestamp + 1);
+    }
+
+    function _argusProject(address[] memory managers)
+        internal
+        pure
+        returns (TaskManager.BootstrapProjectConfig memory)
+    {
+        return TaskManager.BootstrapProjectConfig({
+            title: bytes("Inference research"),
+            metadataHash: bytes32(0),
+            cap: 3 ether,
+            managers: managers,
+            createHats: new uint256[](0),
+            claimHats: new uint256[](0),
+            reviewHats: new uint256[](0),
+            assignHats: new uint256[](0),
+            bountyTokens: new address[](0),
+            bountyCaps: new uint256[](0)
+        });
+    }
+
+    function _argusProjectCall(
+        OrgDeployer.DeploymentResult memory r,
+        TaskManager.BootstrapProjectConfig memory project,
+        bytes32 expectedId
+    ) internal pure returns (IExecutor.Call memory) {
+        return IExecutor.Call(
+            r.executor,
+            0,
+            abi.encodeCall(
+                Executor.checkedCall,
+                (r.taskManager, abi.encodeCall(TaskManager.createProject, (project)), keccak256(abi.encode(expectedId)))
+            )
+        );
+    }
+
+    function _argusPropose(HybridVoting hv, address proposer, IExecutor.Call[][] memory batches)
+        internal
+        returns (uint256 id)
+    {
+        id = hv.proposalsCount();
+        vm.prank(proposer);
+        hv.createProposal("Argus II governance", bytes32(0), 10, 2, batches, new uint256[](0));
+    }
+
+    function _argusVoteYes(HybridVoting hv, uint256 id, address[] memory agents) internal {
+        for (uint256 i; i < 2; ++i) {
+            vm.prank(agents[i]);
+            hv.vote(id, _argusOption(0), _argusOption(100));
+        }
+    }
+
+    function _argusFinalize(HybridVoting hv, uint256 id) internal {
+        vm.warp(hv.proposalEndTimestamp(id) + 1);
+        (uint256 winner, bool valid) = hv.announceWinner(id);
+        assertEq(winner, 0);
+        assertTrue(valid);
+    }
+
+    function _argusOption(uint8 value) internal pure returns (uint8[] memory result) {
+        result = new uint8[](1);
+        result[0] = value;
+    }
+
+    function _argusTask(TaskManager tm, uint256 payout) internal {
+        tm.createTask(payout, "review model calibration", bytes32(0), bytes32(0), address(0), 0, false, 0, 60);
+    }
+
+    function _argusTaskState(TaskManager tm, uint256 id) internal view returns (TaskManager.Task memory) {
+        return abi.decode(tm.getLensData(1, abi.encode(id)), (TaskManager.Task));
     }
 
     /*══════════════════════════════════════ HELPERS ══════════════════════════════════════*/
