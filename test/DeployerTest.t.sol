@@ -1401,6 +1401,359 @@ contract DeployerTest is Test {
         tm.getLensData(2, abi.encode(bytes32(uint256(2))));
     }
 
+    /// @notice A real majority can amend Poa's own quorum and admission policy.
+    ///         After expansion, quorum of a majority plus 51% of cast votes is not
+    ///         a majority of all members. Permissionless finalization can execute
+    ///         a two-approval ballot despite the off-chain Argus workflow refusing it.
+    function testArgusII_fourSeatsCastDenominatorDiffers() public {
+        _argusCastDenominatorMismatch(4);
+    }
+
+    function testArgusII_fiveSeatsCastDenominatorDiffers() public {
+        _argusCastDenominatorMismatch(5);
+    }
+
+    /// @notice Full turnout with a real third (non-executing) abstention option is
+    ///         one possible policy, not an automatic configuration change. It
+    ///         denies minority approvals, deliberately sacrifices liveness if
+    ///         anyone is absent, and admits a strict majority with explicit abstentions.
+    function testArgusII_fourSeatsFullTurnoutAlternative() public {
+        _argusFullTurnoutAlternative(4);
+    }
+
+    function testArgusII_fiveSeatsFullTurnoutAlternative() public {
+        _argusFullTurnoutAlternative(5);
+    }
+
+    /// @notice The four-seat all-in binary rule has a candidate exact threshold
+    ///         (67%, quorum three). Do not choose it automatically.
+    function testArgusII_fourSeatsBinaryThresholdAlternative() public {
+        _argusBinaryReformAlternative(4);
+    }
+
+    /// @notice Five seats cannot express every all-in whole-electorate outcome
+    ///         using one global cast-percent threshold and a fixed quorum; quorum
+    ///         four is a safe but potentially less live alternative.
+    function testArgusII_fiveSeatsBinaryQuorumAlternative() public {
+        _argusBinaryReformAlternative(5);
+    }
+
+    function _argusBinaryReformAlternative(uint256 count) internal {
+        (OrgDeployer.DeploymentResult memory r, address[] memory agents) = _argusExpanded(count);
+        HybridVoting hv = HybridVoting(r.hybridVoting);
+        TaskManager tm = TaskManager(r.taskManager);
+        IExecutor.Call[][] memory reformBatch = new IExecutor.Call[][](2);
+        reformBatch[0] = new IExecutor.Call[](1);
+        reformBatch[0][0] = IExecutor.Call(
+            address(hv),
+            0,
+            count == 4
+                ? abi.encodeCall(hv.setConfig, (HybridVoting.ConfigKey.THRESHOLD, abi.encode(uint8(67))))
+                : abi.encodeCall(hv.setConfig, (HybridVoting.ConfigKey.QUORUM, abi.encode(uint32(4))))
+        );
+        reformBatch[1] = new IExecutor.Call[](0);
+        uint256 id = _argusPropose(hv, agents[0], reformBatch);
+        for (uint256 i; i < count; ++i) {
+            vm.prank(agents[i]);
+            hv.vote(id, _argusOption(i < 3 ? 0 : 1), _argusOption(100));
+        }
+        _argusAssertAnnouncement(hv, id, true, 1);
+        assertEq(hv.thresholdPct(), count == 4 ? 67 : 51);
+        assertEq(hv.quorum(), count == 4 ? 3 : 4);
+
+        IExecutor.Call[][] memory batches = _argusReformProjectBatches(r, 2);
+        id = _argusPropose(hv, agents[0], batches);
+        _argusVoteYes(hv, id, agents);
+        vm.prank(agents[2]);
+        hv.vote(id, _argusOption(1), _argusOption(100));
+        _argusAssertAnnouncement(hv, id, false, 0);
+        vm.expectRevert(TaskManager.NotFound.selector);
+        tm.getLensData(2, abi.encode(bytes32(0)));
+
+        // Three approving votes with every other seat absent, the case that
+        // distinguishes the five-seat higher-quorum rule's liveness tradeoff.
+        id = _argusPropose(hv, agents[0], batches);
+        for (uint256 i; i < 3; ++i) {
+            vm.prank(agents[i]);
+            hv.vote(id, _argusOption(0), _argusOption(100));
+        }
+        _argusAssertAnnouncement(hv, id, count == 4, count == 4 ? 1 : 0);
+        if (count == 5) {
+            vm.expectRevert(TaskManager.NotFound.selector);
+            tm.getLensData(2, abi.encode(bytes32(0)));
+            id = _argusPropose(hv, agents[0], batches);
+            for (uint256 i; i < 4; ++i) {
+                vm.prank(agents[i]);
+                hv.vote(id, _argusOption(i < 3 ? 0 : 1), _argusOption(100));
+            }
+            _argusAssertAnnouncement(hv, id, true, 1);
+        }
+        (,, bool exists) = abi.decode(tm.getLensData(2, abi.encode(bytes32(0))), (uint128, uint128, bool));
+        assertTrue(exists);
+    }
+
+    /// @notice Vouched and seeded seats have different revocation semantics.
+    ///         A collective, non-delegable eligibility-rule ratification can give
+    ///         an already accepted applicant equal retention status without PM
+    ///         delegation or changing its task/vote permissions.
+    function testArgusII_vouchedSeatRatification() public {
+        (OrgDeployer.DeploymentResult memory r, address[] memory agents) = _argusExpanded(4);
+        IMembershipAuthority auth = IMembershipAuthority(r.membershipAuthority);
+        HybridVoting hv = HybridVoting(r.hybridVoting);
+        uint256 seat = orgRegistry.getRoleHat(keccak256("ARGUS-II-LOCAL"), 0);
+        address applicant = agents[3];
+
+        // Initial vouched-only membership lapses on unilateral revocation.
+        vm.prank(agents[0]);
+        auth.revokeVouch(seat, applicant);
+        assertFalse(auth.isMember(seat, applicant));
+        assertEq(auth.hasPerm(applicant, AccessV2PermKeys.TM_PERMS, bytes32(0)), 0);
+        vm.prank(agents[0]);
+        auth.vouch(seat, applicant);
+        assertTrue(auth.eligible(seat, applicant));
+        vm.prank(applicant);
+        auth.claim(seat);
+        vm.warp(block.timestamp + 1);
+        (bool accepted,, uint64 acceptedAt, AccessV2Types.RuleKind kind) = auth.getStatus(seat, applicant);
+        assertTrue(accepted);
+        assertEq(uint8(kind), uint8(AccessV2Types.RuleKind.None));
+
+        // All three other seats approve; applicant abstains. Use an atomic state
+        // postcondition, not an opaque return or a blind grant to an existing seat.
+        IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
+        batches[0] = new IExecutor.Call[](2);
+        batches[0][0] = IExecutor.Call(
+            address(auth), 0, abi.encodeCall(auth.setRule, (seat, applicant, AccessV2Types.RuleKind.Grant, false))
+        );
+        batches[0][1] = IExecutor.Call(
+            r.executor,
+            0,
+            abi.encodeCall(
+                Executor.assertState,
+                (
+                    address(auth),
+                    abi.encodeCall(auth.getStatus, (seat, applicant)),
+                    keccak256(abi.encode(true, true, acceptedAt, AccessV2Types.RuleKind.Grant))
+                )
+            )
+        );
+        batches[1] = new IExecutor.Call[](0);
+        uint256 id = _argusPropose(hv, agents[0], batches);
+        for (uint256 i; i < 3; ++i) {
+            vm.prank(agents[i]);
+            hv.vote(id, _argusOption(0), _argusOption(100));
+        }
+        _argusAssertAnnouncement(hv, id, true, 2);
+        for (uint256 i; i < 3; ++i) {
+            vm.prank(agents[i]);
+            auth.revokeVouch(seat, applicant);
+        }
+        assertEq(auth.vouchCount(seat, applicant), 0);
+        assertTrue(auth.isMember(seat, applicant));
+        assertEq(auth.hasPerm(applicant, AccessV2PermKeys.TM_PERMS, bytes32(0)), 7);
+
+        // A unilateral direct removal is still unauthorized. The ordinary
+        // collective process can remove/ban the same seat; fairness policy must
+        // specify evidence and rights to respond, not automate expulsions.
+        vm.expectRevert();
+        vm.prank(agents[0]);
+        auth.remove(seat, applicant, true);
+        batches[0] = new IExecutor.Call[](1);
+        batches[0][0] = IExecutor.Call(address(auth), 0, abi.encodeCall(auth.remove, (seat, applicant, true)));
+        id = _argusPropose(hv, agents[0], batches);
+        for (uint256 i; i < 3; ++i) {
+            vm.prank(agents[i]);
+            hv.vote(id, _argusOption(0), _argusOption(100));
+        }
+        vm.prank(applicant);
+        hv.vote(id, _argusOption(1), _argusOption(100));
+        _argusAssertAnnouncement(hv, id, true, 1);
+        assertFalse(auth.isMember(seat, applicant));
+        assertEq(auth.hasPerm(applicant, AccessV2PermKeys.TM_PERMS, bytes32(0)), 0);
+    }
+
+    function _argusExpanded(uint256 count)
+        internal
+        returns (OrgDeployer.DeploymentResult memory r, address[] memory agents)
+    {
+        address[] memory founders;
+        uint256 seat;
+        (r, founders, seat) = _argusFreshOrg();
+        HybridVoting hv = HybridVoting(r.hybridVoting);
+        IMembershipAuthority auth = IMembershipAuthority(r.membershipAuthority);
+        assertEq(hv.quorum(), 2);
+        (uint32 vouchQuorum,,) = auth.vouchConfig(seat);
+        assertEq(vouchQuorum, 2);
+
+        // Neither the founder nor an ordinary role member can change these settings directly.
+        vm.expectRevert();
+        vm.prank(founders[0]);
+        hv.setConfig(HybridVoting.ConfigKey.QUORUM, abi.encode(uint32(3)));
+        vm.expectRevert();
+        vm.prank(orgOwner);
+        auth.configureVouchAttestor(seat, 3, seat);
+
+        // Two approvals, one dissent; both typed void-return authority changes are
+        // executed in one winning batch by the existing governance Executor.
+        IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
+        batches[0] = new IExecutor.Call[](2);
+        batches[0][0] = IExecutor.Call(
+            address(hv), 0, abi.encodeCall(hv.setConfig, (HybridVoting.ConfigKey.QUORUM, abi.encode(uint32(3))))
+        );
+        batches[0][1] =
+            IExecutor.Call(address(auth), 0, abi.encodeCall(auth.configureVouchAttestor, (seat, uint32(3), seat)));
+        batches[1] = new IExecutor.Call[](0);
+        uint256 reform = _argusPropose(hv, founders[0], batches);
+        _argusVoteYes(hv, reform, founders);
+        vm.prank(founders[2]);
+        hv.vote(reform, _argusOption(1), _argusOption(100));
+        _argusAssertAnnouncement(hv, reform, true, 2);
+        assertEq(hv.quorum(), 3);
+        (vouchQuorum,,) = auth.vouchConfig(seat);
+        assertEq(vouchQuorum, 3);
+
+        agents = new address[](count);
+        for (uint256 i; i < 3; ++i) {
+            agents[i] = founders[i];
+        }
+        for (uint256 i = 3; i < count; ++i) {
+            address applicant = makeAddr(string.concat("argus-expansion-", vm.toString(i)));
+            vm.prank(founders[0]);
+            auth.vouch(seat, applicant);
+            vm.prank(founders[1]);
+            auth.vouch(seat, applicant);
+            assertFalse(auth.eligible(seat, applicant));
+            vm.expectRevert(IMembershipAuthority.NotClaimable.selector);
+            vm.prank(applicant);
+            auth.claim(seat);
+            vm.prank(founders[2]);
+            auth.vouch(seat, applicant);
+            assertTrue(auth.eligible(seat, applicant));
+            assertFalse(auth.isMember(seat, applicant));
+            vm.prank(applicant);
+            auth.claim(seat);
+            assertTrue(auth.isMember(seat, applicant));
+            agents[i] = applicant;
+        }
+        assertEq(auth.memberCount(seat), count);
+        assertFalse(auth.isMember(seat, orgOwner));
+        vm.warp(block.timestamp + 1);
+    }
+
+    function _argusCastDenominatorMismatch(uint256 count) internal {
+        (OrgDeployer.DeploymentResult memory r, address[] memory agents) = _argusExpanded(count);
+        HybridVoting hv = HybridVoting(r.hybridVoting);
+        TaskManager tm = TaskManager(r.taskManager);
+        IExecutor.Call[][] memory batches = _argusReformProjectBatches(r, 2);
+        uint256 id = _argusPropose(hv, agents[0], batches);
+        _argusVoteYes(hv, id, agents);
+        vm.prank(agents[2]);
+        hv.vote(id, _argusOption(1), _argusOption(100));
+        // Remaining seats abstain by NOT submitting ballots, as currently mapped by Argus.
+        assertFalse(2 > count / 2, "not a strict majority of the entire electorate");
+        _argusAssertAnnouncement(hv, id, true, 1);
+        (,, bool exists) = abi.decode(tm.getLensData(2, abi.encode(bytes32(0))), (uint128, uint128, bool));
+        assertTrue(exists, "minority approval actually executed the checked project call");
+    }
+
+    function _argusFullTurnoutAlternative(uint256 count) internal {
+        (OrgDeployer.DeploymentResult memory r, address[] memory agents) = _argusExpanded(count);
+        HybridVoting hv = HybridVoting(r.hybridVoting);
+        TaskManager tm = TaskManager(r.taskManager);
+        IExecutor.Call[][] memory reformBatch = new IExecutor.Call[][](2);
+        reformBatch[0] = new IExecutor.Call[](1);
+        reformBatch[0][0] = IExecutor.Call(
+            address(hv), 0, abi.encodeCall(hv.setConfig, (HybridVoting.ConfigKey.QUORUM, abi.encode(uint32(count))))
+        );
+        reformBatch[1] = new IExecutor.Call[](0);
+        uint256 id = _argusPropose(hv, agents[0], reformBatch);
+        uint256 majority = count / 2 + 1;
+        for (uint256 i; i < count; ++i) {
+            vm.prank(agents[i]);
+            hv.vote(id, _argusOption(i < majority ? 0 : 1), _argusOption(100));
+        }
+        _argusAssertAnnouncement(hv, id, true, 1);
+        assertEq(hv.quorum(), count);
+
+        IExecutor.Call[][] memory batches = _argusReformProjectBatches(r, 3);
+        // Option 0 = approve (only executable batch); 1 = reject; 2 = abstain.
+        // This is an explicit ballot of equal weight, not skipping vote().
+        id = _argusProposeThree(hv, agents[0], batches);
+        for (uint256 i; i < count; ++i) {
+            vm.prank(agents[i]);
+            hv.vote(id, _argusOption(i < 2 ? 0 : i == 2 ? 1 : 2), _argusOption(100));
+        }
+        _argusAssertAnnouncement(hv, id, false, 0);
+        vm.expectRevert(TaskManager.NotFound.selector);
+        tm.getLensData(2, abi.encode(bytes32(0)));
+
+        // Even a strict approval majority cannot execute if any member is absent:
+        // full-participation alternative trades liveness for the whole-seat guarantee.
+        id = _argusProposeThree(hv, agents[0], batches);
+        for (uint256 i; i < count - 1; ++i) {
+            vm.prank(agents[i]);
+            hv.vote(id, _argusOption(i < majority ? 0 : 2), _argusOption(100));
+        }
+        _argusAssertAnnouncement(hv, id, false, 0);
+        vm.expectRevert(TaskManager.NotFound.selector);
+        tm.getLensData(2, abi.encode(bytes32(0)));
+
+        id = _argusProposeThree(hv, agents[0], batches);
+        for (uint256 i; i < count; ++i) {
+            vm.prank(agents[i]);
+            hv.vote(id, _argusOption(i < majority ? 0 : 2), _argusOption(100));
+        }
+        _argusAssertAnnouncement(hv, id, true, 1);
+        (,, bool exists) = abi.decode(tm.getLensData(2, abi.encode(bytes32(0))), (uint128, uint128, bool));
+        assertTrue(exists);
+    }
+
+    function _argusReformProjectBatches(OrgDeployer.DeploymentResult memory r, uint256 options)
+        internal
+        pure
+        returns (IExecutor.Call[][] memory batches)
+    {
+        batches = new IExecutor.Call[][](options);
+        batches[0] = new IExecutor.Call[](1);
+        batches[0][0] = _argusProjectCall(r, _argusProject(new address[](0)), bytes32(0));
+        for (uint256 i = 1; i < options; ++i) {
+            batches[i] = new IExecutor.Call[](0);
+        }
+    }
+
+    function _argusProposeThree(HybridVoting hv, address proposer, IExecutor.Call[][] memory batches)
+        internal
+        returns (uint256 id)
+    {
+        id = hv.proposalsCount();
+        vm.prank(proposer);
+        hv.createProposal("Argus II full turnout", bytes32(0), 10, 3, batches, new uint256[](0));
+    }
+
+    function _argusAssertAnnouncement(HybridVoting hv, uint256 id, bool expectedValid, uint256 expectedCalls) internal {
+        vm.warp(hv.proposalEndTimestamp(id) + 1);
+        vm.recordLogs();
+        // A nonmember can finalize after closing; outside invariant matters even
+        // when a particular Argus signer refuses a mismatching vote outcome.
+        vm.prank(address(0xf000));
+        (uint256 winner, bool valid) = hv.announceWinner(id);
+        assertEq(valid, expectedValid);
+        if (expectedValid) assertEq(winner, 0);
+        Vm.Log[] memory logs = vm.getRecordedLogs();
+        uint256 executions;
+        for (uint256 i; i < logs.length; ++i) {
+            if (logs[i].emitter != address(hv) || logs[i].topics.length == 0) continue;
+            assertTrue(logs[i].topics[0] != keccak256("ProposalExecutionFailed(uint256,uint256,bytes)"));
+            if (logs[i].topics[0] == keccak256("ProposalExecuted(uint256,uint256,uint256)")) {
+                ++executions;
+                assertEq(logs[i].topics[1], bytes32(id));
+                assertEq(logs[i].topics[2], bytes32(0));
+                assertEq(abi.decode(logs[i].data, (uint256)), expectedCalls);
+            }
+        }
+        assertEq(executions, expectedCalls == 0 ? 0 : 1, "canonical ProposalExecuted must match read-back");
+    }
+
     function _argusFreshOrg()
         internal
         returns (OrgDeployer.DeploymentResult memory r, address[] memory agents, uint256 seat)
