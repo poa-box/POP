@@ -18,8 +18,12 @@ import {UniversalAccountRegistry} from "../../src/UniversalAccountRegistry.sol";
 import {RoleConfigStructs} from "../../src/libs/RoleConfigStructs.sol";
 import {ParticipationToken} from "../../src/ParticipationToken.sol";
 import {QuickJoin} from "../../src/QuickJoin.sol";
+import {ReviewedRelease} from "../helpers/ReviewedRelease.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 import {PoaManager} from "../../src/PoaManager.sol";
+import {IMailbox} from "../../src/crosschain/interfaces/IHyperlane.sol";
+import {PoaManagerSatellite} from "../../src/crosschain/PoaManagerSatellite.sol";
+import {IBeacon} from "@openzeppelin/contracts/proxy/beacon/IBeacon.sol";
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
 import {BeaconProxy} from "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
 
@@ -103,9 +107,8 @@ import {BeaconProxy} from "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol"
  *
  *   1. Step1_DeployOnGnosis   --rpc-url gnosis   --broadcast --slow   (DD-deploy HV+DDV v11 impls)
  *   2. Step2_UpgradeFromArbitrum --rpc-url arbitrum --broadcast --slow (DD-deploy on Arbitrum +
- *        Hub.upgradeBeaconCrossChain HV+DDV → Arbitrum local + Gnosis cross-chain dispatch)
- *   3. Step2b_UpgradeGnosis   --rpc-url gnosis   --broadcast --slow   (Satellite.upgradeBeaconDirect
- *        HV+DDV — the destination-chain path, skips the ~5-min Hyperlane wait)
+ *        Hub.executeReviewed for HV+DDV on Arbitrum and each destination)
+ *   3. Step2b_UpgradeGnosis   --rpc-url gnosis   (read-only destination outcome check)
  *   4. Step3_Verify           --rpc-url gnosis / --rpc-url arbitrum   (read-only PASS check)
  *   (Factory redeploy + OrgDeployer proxy cut-over: separate, gated on WS-A OrgDeployer setter —
  *    see FACTORY RE-POINT MECHANISM above.)
@@ -125,7 +128,6 @@ address constant GNOSIS_POA_MANAGER = 0x794fD39e75140ee1545B1B022E5486B7c863789b
 address constant GNOSIS_SATELLITE = 0x4Ad70029a9247D369a5bEA92f90840B9ee58eD06; // owner = Hudson
 address constant ARB_POA_MANAGER = 0xFF585Fae4A944cD173B19158C6FC5E08980b0815; // owned by the Hub
 address constant HUDSON_ADMIN = 0xA6F4D9f44Dd980b7168D829d5f74c2b00a46b2c9;
-uint256 constant HYPERLANE_FEE = 0.005 ether;
 
 string constant HV_VERSION = "v11";
 string constant DDV_VERSION = "v11";
@@ -180,20 +182,70 @@ contract Step1_DeployOnGnosis is Script {
     }
 }
 
+/// @dev Run only in the script VM, before signing or broadcasting. Override the shared beacon
+/// temporarily so an indirect mirror is checked against the release runtime and STATIC pins are skipped.
+abstract contract VotingReleasePreflight is Script {
+    bytes32 private constant BEACON_SLOT = bytes32(uint256(keccak256("eip1967.proxy.beacon")) - 1);
+    bytes32 private constant VOTING_TYPE = keccak256("HybridVoting");
+    address internal constant GNOSIS_REGISTRY = 0x3744b372abc41589226313F2bB1dB3aCAa22A854;
+    address internal constant ARBITRUM_REGISTRY = 0x7B023B9566b96616D54935AE8De80579c93f62aC;
+
+    function _checkFleet(PoaManagerHub hub) internal {
+        require(block.chainid == 42161, "expected Arbitrum");
+        _checkOrgs(ARBITRUM_REGISTRY, address(hub.poaManager()));
+        uint256 homeFork = vm.activeFork();
+        uint256 count = hub.satelliteCount();
+        for (uint256 i; i < count; ++i) {
+            (uint32 domain, bytes32 target, bool active) = hub.satellites(i);
+            if (!active) continue;
+            string memory suffix = vm.toString(uint256(domain));
+            string memory rpc = domain == 100 ? "gnosis" : vm.envString(string.concat("GOVERNANCE_RPC_", suffix));
+            address registry =
+                domain == 100 ? GNOSIS_REGISTRY : vm.envAddress(string.concat("GOVERNANCE_REGISTRY_", suffix));
+            vm.createSelectFork(rpc);
+            PoaManagerSatellite satellite = PoaManagerSatellite(payable(address(uint160(uint256(target)))));
+            require(IMailbox(satellite.mailbox()).localDomain() == domain, "wrong satellite domain");
+            _checkOrgs(registry, address(satellite.poaManager()));
+            vm.selectFork(homeFork);
+        }
+    }
+
+    function _checkOrgs(address registry, address manager) internal {
+        address sharedBeacon = PoaManager(manager).getBeaconById(VOTING_TYPE);
+        require(sharedBeacon.code.length > 0 && registry.code.length > 0, "unknown voting infrastructure");
+        address shadow = address(new HybridVoting());
+        GovernanceFactory guard = new GovernanceFactory();
+        vm.mockCall(sharedBeacon, abi.encodeCall(IBeacon.implementation, ()), abi.encode(shadow));
+        bytes32[] memory orgIds = OrgRegistry(registry).getOrgIds();
+        for (uint256 i; i < orgIds.length; ++i) {
+            address governor = OrgRegistry(registry).proxyOf(orgIds[i], VOTING_TYPE);
+            if (governor == address(0)) continue;
+            address beacon = address(uint160(uint256(vm.load(governor, BEACON_SLOT))));
+            require(beacon.code.length > 0, "unknown governor beacon");
+            if (IBeacon(beacon).implementation() != shadow) continue;
+            require(Executor(payable(HybridVoting(governor).executor())).allowedCaller() == governor, "wrong caller");
+            address[] memory voters = vm.envAddress(string.concat("CUTOVER_WITNESSES_", vm.toString(governor)), ",");
+            guard.validateElectorate(governor, voters);
+        }
+        vm.clearMockedCalls();
+    }
+}
+
 /// @title Step2_UpgradeFromArbitrum — DD-deploy on Arbitrum + upgrade both beacons Arbitrum-local
 ///        AND cross-chain-dispatch to Gnosis via the Hub.
-contract Step2_UpgradeFromArbitrum is Script {
+contract Step2_UpgradeFromArbitrum is VotingReleasePreflight {
     function run() public {
         uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
         DeterministicDeployer dd = DeterministicDeployer(DD);
         PoaManagerHub hub = PoaManagerHub(payable(HUB));
-        require(hub.owner() == vm.addr(key), "Step2: signer must own Hub");
+        _checkFleet(hub);
+        // The checked release executes through the owning timelock after handoff.
         console.log("\n=== Step 2: Upgrade from Arbitrum (local + cross-chain to Gnosis) ===");
         vm.startBroadcast(key);
         _upgrade(hub, dd, "HybridVoting", HV_VERSION, type(HybridVoting).creationCode);
         _upgrade(hub, dd, "DirectDemocracyVoting", DDV_VERSION, type(DirectDemocracyVoting).creationCode);
         vm.stopBroadcast();
-        console.log("\nWait ~5 min for Hyperlane OR run Step2b_UpgradeGnosis to upgrade Gnosis directly.");
+        console.log("\nCheck each CommandApplied receipt and run Step2b_UpgradeGnosis on Gnosis.");
     }
 
     function _upgrade(
@@ -206,30 +258,32 @@ contract Step2_UpgradeFromArbitrum is Script {
         bytes32 salt = dd.computeSalt(typeName, version);
         address impl = dd.computeAddress(salt);
         if (impl.code.length == 0) impl = dd.deploy(salt, code);
-        hub.upgradeBeaconCrossChain{value: HYPERLANE_FEE}(typeName, impl, version);
+        ReviewedRelease.upgrade(hub, typeName, impl, version);
         console.log(typeName, "upgraded (Arbitrum local + Gnosis dispatch):", impl);
     }
 }
 
-/// @title Step2b_UpgradeGnosis — upgrade the two Gnosis beacons directly (no Hyperlane wait).
-///        Requires Step1 impls already deployed on Gnosis.
+/// @notice Read the destination outcome after the reviewed Hub release. An outstanding
+/// message retains its sequence and predecessor. Recovery goes through PrepareReviewedRepair.
 contract Step2b_UpgradeGnosis is Script {
-    function run() public {
-        uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
+    function run() public view {
+        require(block.chainid == 100, "expected Gnosis");
         DeterministicDeployer dd = DeterministicDeployer(DD);
-        console.log("\n=== Step 2b: Upgrade Gnosis beacons via Satellite.upgradeBeaconDirect ===");
-        vm.startBroadcast(key);
-        _upgrade(dd, "HybridVoting", HV_VERSION);
-        _upgrade(dd, "DirectDemocracyVoting", DDV_VERSION);
-        vm.stopBroadcast();
-        console.log("\nNext: Step3_Verify on Gnosis");
+        PoaManager manager = PoaManager(GNOSIS_POA_MANAGER);
+        require(manager.owner() == GNOSIS_SATELLITE, "unexpected manager custody");
+        _confirm(dd, manager, "HybridVoting", HV_VERSION);
+        _confirm(dd, manager, "DirectDemocracyVoting", DDV_VERSION);
     }
 
-    function _upgrade(DeterministicDeployer dd, string memory typeName, string memory version) internal {
-        address impl = dd.computeAddress(dd.computeSalt(typeName, version));
-        require(impl.code.length > 0, "Step2b: impl not deployed on Gnosis (run Step1 first)");
-        ISatellite(GNOSIS_SATELLITE).upgradeBeaconDirect(typeName, impl, version);
-        console.log(typeName, "upgraded on Gnosis:", impl);
+    function _confirm(DeterministicDeployer dd, PoaManager manager, string memory name, string memory version)
+        private
+        view
+    {
+        address expected = dd.computeAddress(dd.computeSalt(name, version));
+        require(
+            expected.code.length > 0 && manager.getCurrentImplementationById(keccak256(bytes(name))) == expected,
+            "Reviewed destination command pending; check receipt or prepare reviewed repair"
+        );
     }
 }
 
@@ -278,6 +332,22 @@ contract SimMockHats {
 
     function mint(uint256 hat, address who) external {
         wears[hat][who] = true;
+    }
+
+    function hasPerm(address user, bytes32, bytes32) external view returns (uint256) {
+        return wears[1][user] ? 1 : 0;
+    }
+
+    function activeMemberSince(uint256 subject, address user) external view returns (uint64) {
+        return wears[subject][user] ? 1 : type(uint64).max;
+    }
+
+    function electorateVersion() external pure returns (uint256) {
+        return 0;
+    }
+
+    function electorateVersion(uint256) external pure returns (uint256) {
+        return 0;
     }
 
     function isWearerOfHat(address user, uint256 hat) external view returns (bool) {
@@ -388,11 +458,13 @@ abstract contract GovernanceUpgradeSimBase is Script {
         uint256 creatorHat = 1;
         address actor = makeAddr("ws-b-gov-actor");
         hats.mint(creatorHat, actor);
+        address second = makeAddr("ws-b-independent-voter");
+        hats.mint(creatorHat, second);
 
         HybridVoting hv = _deployHybridProxy(hvBeacon, address(hats), address(exec), creatorHat);
 
         _assertM14PollHatCap(hv, actor);
-        _assertH05Retryable(hv, actor);
+        _assertH05Retryable(hv, actor, second);
     }
 
     function _deployHybridProxy(address beacon, address hats, address exec, uint256 creatorHat)
@@ -408,12 +480,13 @@ abstract contract GovernanceUpgradeSimBase is Script {
             quadratic: false,
             minBalance: 0,
             asset: address(0),
-            hatIds: new uint256[](0) // un-gated → every voter (incl. this sim) gets DIRECT power
+            hatIds: creatorHats
         });
-        bytes memory init = abi.encodeWithSelector(
-            HybridVoting.initialize.selector, hats, exec, creatorHats, new address[](0), uint8(50), classes
-        );
+        bytes memory init =
+            abi.encodeWithSelector(HybridVoting.initialize.selector, exec, uint8(51), uint32(2), classes);
         hv = HybridVoting(address(new BeaconProxy(beacon, init)));
+        vm.prank(exec);
+        hv.setMembershipAuthority(hats);
     }
 
     function _assertM14PollHatCap(HybridVoting hv, address actor) internal {
@@ -443,7 +516,7 @@ abstract contract GovernanceUpgradeSimBase is Script {
         console.log("(M-14) MAX_POLL_HATS cap enforced OK, cap =", max);
     }
 
-    function _assertH05Retryable(HybridVoting hv, address actor) internal {
+    function _assertH05Retryable(HybridVoting hv, address actor, address second) internal {
         SimMutableTarget target = new SimMutableTarget(); // starts reverting
 
         IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
@@ -464,7 +537,9 @@ abstract contract GovernanceUpgradeSimBase is Script {
         vm.prank(actor);
         hv.vote(id, idx, w);
 
-        vm.warp(vm.getBlockTimestamp() + 16 minutes);
+        vm.prank(second);
+        hv.vote(id, idx, w);
+        vm.warp(hv.proposalEndTimestamp(id) + 1);
 
         // First finalize: execution reverts inside the executor; announceWinner does NOT revert.
         vm.prank(actor);
@@ -677,7 +752,7 @@ contract SimGnosis is GovernanceUpgradeSimBase {
         classes = new IHybridVotingInit.ClassConfig[](2);
         classes[0] = IHybridVotingInit.ClassConfig({
             strategy: IHybridVotingInit.ClassStrategy.DIRECT,
-            slicePct: 50,
+            slicePct: 60,
             quadratic: false,
             minBalance: 0,
             asset: address(0),
@@ -685,7 +760,7 @@ contract SimGnosis is GovernanceUpgradeSimBase {
         });
         classes[1] = IHybridVotingInit.ClassConfig({
             strategy: IHybridVotingInit.ClassStrategy.ERC20_BAL,
-            slicePct: 50,
+            slicePct: 40,
             quadratic: false,
             minBalance: 0,
             asset: address(0), // backfilled to the soulbound PT by GovernanceFactory (H-06 safe path)
@@ -697,6 +772,8 @@ contract SimGnosis is GovernanceUpgradeSimBase {
         roles = new RoleConfigStructs.RoleConfig[](2);
         roles[0] = _role("DEFAULT", false);
         roles[1] = _role("EXECUTIVE", true);
+        roles[0].distribution.additionalWearers = new address[](1);
+        roles[0].distribution.additionalWearers[0] = address(0xB0A2D);
     }
 
     function _role(string memory name, bool isTop) internal pure returns (RoleConfigStructs.RoleConfig memory r) {
@@ -779,7 +856,7 @@ contract SimArbitrum is GovernanceUpgradeSimBase {
     function _upgradeBeacon(string memory typeName, address newImpl, string memory version) internal override {
         vm.deal(HUDSON_ADMIN, 1 ether);
         vm.prank(HUDSON_ADMIN);
-        PoaManagerHub(payable(HUB)).upgradeBeaconCrossChain{value: HYPERLANE_FEE}(typeName, newImpl, version);
+        ReviewedRelease.upgrade(PoaManagerHub(payable(HUB)), typeName, newImpl, version);
     }
 
     function run() public {

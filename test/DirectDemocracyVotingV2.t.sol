@@ -173,65 +173,28 @@ contract DirectDemocracyVotingV2Test is Test {
         assertTrue(dd.pollRestricted(0));
     }
 
-    /* ─────────────────────────────────────────────────────────────────────────
-              H-2: EXECUTABLE restricted poll CANNOT lower quorum (max enforced)
-       ───────────────────────────────────────────────────────────────────────── */
-
-    /// @notice The crit-security H-2 attack: a restricted executable poll tries to set a tiny
-    ///         override to push a batch through with one voter. effectiveQuorum = max(global, 1)
-    ///         keeps the global bar, so it stays invalid.
-    function testH2ExecutableRestrictedCannotLowerQuorum() public {
-        _setGlobalQuorum(3);
-
-        vm.prank(creator);
-        dd.createProposalV2(bytes("attack"), bytes32(0), 10, 2, _executableBatches(2), _pollHats(), 1);
-        uint256 id = dd.proposalsCount() - 1;
-
-        _voteYes(id, creator); // single captured voter
-        vm.warp(block.timestamp + 11 minutes);
-        (, bool valid) = dd.announceWinner(id);
-        assertFalse(valid, "override cannot lower quorum on executable proposal");
+    /// @notice Restricted electorates are limited to signaling polls on both entry points.
+    function testRestrictedBindingRejectedAcrossEntryPoints() public {
+        vm.startPrank(creator);
+        vm.expectRevert(VotingErrors.InvalidBindingBallot.selector);
+        dd.createProposal(bytes("Restricted"), bytes32(0), 1440, 2, _executableBatches(2), _pollHats());
+        vm.expectRevert(VotingErrors.InvalidBindingBallot.selector);
+        dd.createProposalV2(bytes("Restricted V2"), bytes32(0), 1440, 2, _executableBatches(2), _pollHats(), 3);
+        vm.stopPrank();
     }
 
-    /// @notice Override CAN raise quorum on an executable proposal (must clear the higher bar).
-    function testH2ExecutableRestrictedOverrideRaises() public {
-        _setGlobalQuorum(1);
-
-        vm.prank(creator);
-        dd.createProposalV2(bytes("raise"), bytes32(0), 10, 2, _executableBatches(2), _pollHats(), 3);
-        uint256 id = dd.proposalsCount() - 1;
-
-        // Only 2 voters — below the raised override of 3.
-        _voteYes(id, creator);
-        _voteYes(id, _voter(1));
-        vm.warp(block.timestamp + 11 minutes);
-        (, bool valid) = dd.announceWinner(id);
-        assertFalse(valid, "2 voters < raised quorum 3");
+    function testShortBindingBallotsStillRequireAnEmptyRejectOption() public {
+        uint256[] memory electorate = new uint256[](0);
+        vm.startPrank(creator);
+        vm.expectRevert(VotingErrors.InvalidBindingBallot.selector);
+        dd.createProposal("Only action", 0, 1, 1, _executableBatches(1), electorate);
+        IExecutor.Call[][] memory options = _executableBatches(2);
+        options[1] = options[0];
+        vm.expectRevert(VotingErrors.InvalidBindingBallot.selector);
+        dd.createProposalV2("Two actions", 0, 1, 2, options, electorate, 0);
+        vm.stopPrank();
     }
 
-    /// @notice With enough voters the raised-quorum executable proposal passes and executes.
-    function testH2ExecutableRestrictedRaisedQuorumMet() public {
-        _setGlobalQuorum(1);
-
-        vm.prank(creator);
-        dd.createProposalV2(bytes("meet"), bytes32(0), 10, 2, _executableBatches(2), _pollHats(), 3);
-        uint256 id = dd.proposalsCount() - 1;
-
-        _voteYes(id, creator);
-        _voteYes(id, _voter(1));
-        _voteYes(id, _voter(2));
-        vm.warp(block.timestamp + 11 minutes);
-        (uint256 winner, bool valid) = dd.announceWinner(id);
-        assertTrue(valid, "3 voters == raised quorum 3");
-        assertEq(winner, 0);
-    }
-
-    /* ─────────────────────────────────────────────────────────────────────────
-              Signal (non-executable) poll MAY lower quorum; small group passes
-       ───────────────────────────────────────────────────────────────────────── */
-
-    /// @notice A restricted signal poll (empty batches) may lower quorum below the global value;
-    ///         a small group can pass it.
     function testSignalPollMayLowerQuorumAndPasses() public {
         _setGlobalQuorum(5);
 
@@ -296,7 +259,7 @@ contract DirectDemocracyVotingV2Test is Test {
         vm.prank(creator);
         dd.createProposalV2(bytes("new-2"), bytes32(0), 10, 2, _emptyBatches(2), _pollHats(), 9);
         vm.prank(creator);
-        dd.createProposalV2(bytes("new-3"), bytes32(0), 15, 2, _executableBatches(2), _pollHats(), 2);
+        dd.createProposalV2(bytes("new-3"), bytes32(0), 15, 2, _emptyBatches(2), _pollHats(), 2);
 
         // Old proposals unchanged.
         assertEq(dd.proposalEndTimestamp(0), end0, "old p0 end intact");

@@ -15,6 +15,9 @@ import {AccessV2PermKeys} from "../src/libs/AccessV2PermKeys.sol";
 
 /// @dev Minimal ParticipationToken mock (mint only; no wiring gate needed for these tests).
 contract MockPTV2 is IParticipationToken {
+    function issuanceLimits() external pure returns (uint256, uint256, uint256) {
+        return (type(uint256).max, type(uint256).max, 0);
+    }
     mapping(address => uint256) public override balanceOf;
     uint256 public override totalSupply;
     address public edu;
@@ -90,6 +93,8 @@ contract MockPTV2 is IParticipationToken {
             uint256[] memory memberHats = new uint256[](1);
             memberHats[0] = MEMBER_HAT;
             hub.initialize(address(token), executor);
+            vm.prank(executor);
+            hub.setCreatorRewardCap(type(uint128).max);
 
             // Real authority (executor = this test contract so config calls are direct).
             auth = _deployAuthority();

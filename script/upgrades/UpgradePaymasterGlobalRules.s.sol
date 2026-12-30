@@ -406,31 +406,15 @@ contract Step1b_DeployImplArbitrum is Script {
 /// @title Step2_UpgradeGnosis — point the Gnosis PaymasterHub beacon at v20 (destination-chain
 ///        direct path; no Hyperlane fee/wait). Registers (PaymasterHub, v20) in the registry.
 contract Step2_UpgradeGnosis is Script {
-    function run() public {
-        uint256 deployerKey = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
-        require(IGnosisSatellite(GNOSIS_SATELLITE).owner() == vm.addr(deployerKey), "signer must own the Satellite");
-        DeterministicDeployer dd = DeterministicDeployer(DD);
-        address impl = dd.computeAddress(dd.computeSalt("PaymasterHub", VERSION));
-        require(impl.code.length > 0, "run Step1 first");
-        vm.startBroadcast(deployerKey);
-        IGnosisSatellite(GNOSIS_SATELLITE).upgradeBeaconDirect("PaymasterHub", impl, VERSION);
-        vm.stopBroadcast();
-        console.log("Gnosis PaymasterHub beacon upgraded to v20:", impl);
+    function run() public pure {
+        revert("Use the per-chain PaymasterHub liquidity migration");
     }
 }
 
 /// @title Step2b_UpgradeArbitrum — same via PoaManagerHub.upgradeBeaconLocal.
 contract Step2b_UpgradeArbitrum is Script {
-    function run() public {
-        uint256 deployerKey = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
-        require(PoaManagerHub(payable(HUB)).owner() == vm.addr(deployerKey), "signer must own the Hub");
-        DeterministicDeployer dd = DeterministicDeployer(DD);
-        address impl = dd.computeAddress(dd.computeSalt("PaymasterHub", VERSION));
-        require(impl.code.length > 0, "run Step1b first");
-        vm.startBroadcast(deployerKey);
-        PoaManagerHub(payable(HUB)).upgradeBeaconLocal("PaymasterHub", impl, VERSION);
-        vm.stopBroadcast();
-        console.log("Arbitrum PaymasterHub beacon upgraded to v20:", impl);
+    function run() public pure {
+        revert("Use the per-chain PaymasterHub liquidity migration");
     }
 }
 

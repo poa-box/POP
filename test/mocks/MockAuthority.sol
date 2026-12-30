@@ -9,6 +9,14 @@ pragma solidity ^0.8.20;
 ///      reverting authority; `checkHatWearerStatus` performs an SSTORE so a CALL-vs-STATICCALL
 ///      regression (ruling R5) is observable.
 contract MockAuthority {
+    bytes32 public orgId;
+    address public executor;
+
+    function setIdentity(bytes32 org, address exec) external {
+        orgId = org;
+        executor = exec;
+    }
+
     mapping(address => mapping(uint256 => bool)) public wearer;
     mapping(address => mapping(uint256 => bool)) public eligibleFlag;
     mapping(address => mapping(uint256 => bool)) public standingFlag;

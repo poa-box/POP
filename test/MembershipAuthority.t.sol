@@ -453,6 +453,57 @@ contract MembershipAuthorityDelegationTest is MembershipAuthorityBase {
         assertTrue(auth.isMember(member, alice));
     }
 
+    function testMinterHonorsInheritedDelayAndPause() public {
+        uint256[] memory roles = new uint256[](1);
+        roles[0] = member;
+        uint256 group = auth.createGroup("Managed", bytes32(0), "", roles);
+        auth.setManagerConfig(member, 0, 0, 0);
+        auth.setManagerConfig(group, managerRole, 1, 3 days);
+        vm.prank(bob);
+        uint256 pid = auth.delegatedOffer(member, alice);
+        uint64 at = auth.getPending(pid).activatesAt;
+        assertEq(at, block.timestamp + 3 days);
+        vm.expectRevert(abi.encodeWithSelector(IMembershipAuthority.NotYetActive.selector, at));
+        auth.mintHat(member, alice);
+        vm.warp(at);
+        auth.setPaused(true);
+        vm.expectRevert(IMembershipAuthority.Paused.selector);
+        auth.mintHat(member, alice);
+        auth.setPaused(false);
+        auth.mintHat(member, alice);
+        assertTrue(auth.isMember(member, alice));
+        assertFalse(auth.getPending(pid).exists);
+    }
+
+    function testCanClaimReportsRevokedManagerAndPause() public {
+        vm.prank(bob);
+        uint256 pending = auth.delegatedOffer(member, alice);
+        vm.warp(auth.getPending(pending).activatesAt);
+        auth.setManagerConfig(member, 0, 0, 0);
+        (AccessV2Types.ActionReason reason,,) = auth.canClaim(member, alice);
+        assertEq(uint8(reason), uint8(AccessV2Types.ActionReason.ManagerRevoked));
+        auth.setPaused(true);
+        (reason,,) = auth.canClaim(member, alice);
+        assertEq(uint8(reason), uint8(AccessV2Types.ActionReason.Paused));
+    }
+
+    function testElectorateDigestIgnoresUnrelatedSubjectAndNoOpClears() public {
+        assertEq(auth.electorateVersion(type(uint256).max), 0);
+        uint256[] memory roles = new uint256[](1);
+        roles[0] = member;
+        uint256 group = auth.createGroup("Voters", bytes32(0), "", roles);
+        auth.setPerm(group, AccessV2PermKeys.DD_VOTE, bytes32(0), _word(1, false));
+        uint256 before = auth.electorateVersion();
+        uint256 groupBefore = auth.electorateVersion(group);
+        auth.clearRule(member, alice);
+        auth.setSubjectDefault(open, false, true);
+        assertEq(auth.electorateVersion(), before);
+        assertEq(auth.electorateVersion(group), groupBefore);
+        auth.setSubjectDefault(member, true, false);
+        assertNotEq(auth.electorateVersion(), before);
+        assertNotEq(auth.electorateVersion(group), groupBefore);
+    }
+
     function testDelegatedOfferClaimIsFinalize() public {
         vm.prank(bob);
         uint256 pid = auth.delegatedOffer(member, alice);
@@ -754,6 +805,19 @@ contract MembershipAuthorityActivationTest is MembershipAuthorityBase {
         vm.prank(alice);
         auth.claim(r);
         assertEq(auth.activeMemberSince(alice, AccessV2PermKeys.DD_VOTE, bytes32(0)), 500);
+    }
+
+    function testActivationRequiresAPositivePermissionValue() public {
+        uint256 r = _defaultAllowRole("Open");
+        vm.prank(alice);
+        auth.claim(r);
+        auth.setPerm(r, AccessV2PermKeys.DD_VOTE, bytes32(0), _word(0, false));
+        assertEq(auth.hasPerm(alice, AccessV2PermKeys.DD_VOTE, bytes32(0)), 0);
+        assertEq(auth.activeMemberSince(alice, AccessV2PermKeys.DD_VOTE, bytes32(0)), type(uint64).max);
+        uint256 before = auth.electorateVersion();
+        auth.setPerm(r, AccessV2PermKeys.DD_VOTE, bytes32(0), _word(1, false));
+        assertGt(auth.electorateVersion(), before);
+        assertEq(auth.activeMemberSince(alice, AccessV2PermKeys.DD_VOTE, bytes32(0)), block.timestamp);
     }
 
     function testGroupEarliestActivationGoverns() public {

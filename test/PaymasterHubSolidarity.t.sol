@@ -4,7 +4,8 @@ pragma solidity ^0.8.24;
 import {Test, Vm, console2} from "forge-std/Test.sol";
 import {PaymasterHub} from "../src/PaymasterHub.sol";
 import {PaymasterHubErrors} from "../src/libs/PaymasterHubErrors.sol";
-import {PaymasterFinanceLib} from "../src/libs/PaymasterFinanceLib.sol";
+import {PaymasterAdminLib} from "../src/libs/PaymasterAdminLib.sol";
+import {PaymasterLiquidityLib} from "../src/libs/PaymasterLiquidityLib.sol";
 import {PaymasterHubLens} from "../src/PaymasterHubLens.sol";
 import {IPaymaster} from "../src/interfaces/IPaymaster.sol";
 import {IEntryPoint} from "../src/interfaces/IEntryPoint.sol";
@@ -28,6 +29,27 @@ contract MockEntryPoint is IEntryPoint {
         require(_deposits[msg.sender] >= withdrawAmount, "Insufficient deposit");
         _deposits[msg.sender] -= withdrawAmount;
         withdrawAddress.transfer(withdrawAmount);
+    }
+
+    // Model the ordering of v0.7 deposit debits and refunds.
+    function prefund(PaymasterHub hub, PackedUserOperation memory op, uint256 amount)
+        external
+        returns (bytes memory context)
+    {
+        _deposits[address(hub)] -= amount;
+        (context,) = hub.validatePaymasterUserOp(op, bytes32(0), amount);
+    }
+
+    function finish(
+        PaymasterHub hub,
+        bytes memory context,
+        IPaymaster.PostOpMode mode,
+        uint256 costSoFar,
+        uint256 gasPrice,
+        uint256 refund
+    ) external {
+        hub.postOp{gas: 80_000}(mode, context, costSoFar, gasPrice);
+        _deposits[address(hub)] += refund;
     }
 
     function balanceOf(address account) external view override returns (uint256) {
@@ -500,7 +522,7 @@ contract PaymasterHubSolidarityTest is Test {
         assertEq(fin2.solidarityUsedThisPeriod, 0); // Should be reset
     }
 
-    function testPeriodResetOnDepositThresholdCrossing() public {
+    function testDepositThresholdCrossingKeepsSamePeriod() public {
         // Start below minimum (grace period just ended)
         vm.warp(block.timestamp + 91 days);
 
@@ -519,7 +541,7 @@ contract PaymasterHubSolidarityTest is Test {
         hub.depositForOrg{value: 0.002 ether}(ORG_ALPHA); // Total now 0.004 ETH
 
         PaymasterHub.OrgFinancials memory fin2 = hub.getOrgFinancials(ORG_ALPHA);
-        assertGt(fin2.periodStart, initialPeriodStart);
+        assertEq(fin2.periodStart, initialPeriodStart);
         assertEq(fin2.solidarityUsedThisPeriod, 0);
     }
 
@@ -1675,7 +1697,7 @@ contract PaymasterHubSolidarityTest is Test {
         assertEq(hub.getOrgDeployCount(sender), 1, "Deploy count should be 1");
 
         PaymasterHub.SolidarityFund memory fundAfter = hub.getSolidarityFund();
-        assertEq(fundBefore.balance - fundAfter.balance, 50_000, "Solidarity should be deducted by actual cost");
+        assertEq(fundAfter.balance, fundBefore.balance, "Overhead can use the entire prefund");
     }
 
     /// @notice Second deploy succeeds, third is rejected (lifetime limit of 2)
@@ -2010,7 +2032,7 @@ contract PaymasterHubSolidarityTest is Test {
         (bytes memory context,) = hub.validatePaymasterUserOp(userOp, keccak256("hash"), MAX_COST);
 
         vm.expectEmit(true, false, false, true);
-        emit OrgDeploymentSponsored(sender, 50_000);
+        emit OrgDeploymentSponsored(sender, MAX_COST);
 
         vm.prank(address(entryPoint));
         hub.postOp(IPaymaster.PostOpMode.opSucceeded, context, 50_000, 1);
@@ -2024,149 +2046,6 @@ contract PaymasterHubSolidarityTest is Test {
         vm.expectEmit(false, false, false, true);
         emit PaymasterHubErrors.OrgDeployConfigUpdated(0.1 ether, 50, 3, true, deployer);
         hub.setOrgDeployConfig(0.1 ether, 50, 3, true, deployer);
-    }
-
-    /// @notice postOpReverted mode: solidarity still deducted, counter NOT incremented
-    function testOrgDeployPostOpReverted() public {
-        address deployer = address(0xDE);
-        _setupOrgDeploy(deployer);
-
-        address sender = address(new DummySender());
-        bytes memory pmData = _buildPaymasterData(bytes32(0), SUBJECT_TYPE_ORG_DEPLOY, bytes32(0), RULE_ID_GENERIC);
-        bytes memory callData = _buildOrgDeployCallData(deployer);
-        PackedUserOperation memory userOp = _buildUserOp(sender, callData, pmData);
-
-        vm.prank(address(entryPoint));
-        (bytes memory context,) = hub.validatePaymasterUserOp(userOp, keccak256("hash"), MAX_COST);
-
-        PaymasterHub.SolidarityFund memory fundBefore = hub.getSolidarityFund();
-
-        // postOpReverted = the first postOp itself reverted, EntryPoint retries
-        vm.prank(address(entryPoint));
-        hub.postOp(IPaymaster.PostOpMode.postOpReverted, context, 50_000, 1);
-
-        // Counter should NOT increment (postOpReverted != opSucceeded)
-        assertEq(hub.getOrgDeployCount(sender), 0, "postOpReverted should not increment deploy count");
-
-        // Solidarity should still be deducted (paymaster was still charged)
-        PaymasterHub.SolidarityFund memory fundAfter = hub.getSolidarityFund();
-        assertEq(fundBefore.balance - fundAfter.balance, 50_000, "Solidarity should be deducted even on postOpReverted");
-    }
-
-    /// @notice postOpReverted with depleted solidarity fund does NOT revert for onboarding
-    function testOnboardingPostOpRevertedDepletedSolidarity() public {
-        // Donate minimal solidarity — just enough for validation
-        hub.donateToSolidarity{value: MAX_COST}();
-        vm.prank(poaManager);
-        hub.unpauseSolidarityDistribution();
-        vm.prank(poaManager);
-        hub.setOnboardingConfig(uint128(MAX_COST), 10, 0, true, address(0));
-
-        address newAccount = address(0xbeef);
-        bytes memory pmData = _buildPaymasterData(bytes32(0), SUBJECT_TYPE_POA_ONBOARDING, bytes32(0), RULE_ID_GENERIC);
-        PackedUserOperation memory userOp = _buildUserOp(newAccount, "", pmData);
-        userOp.initCode = hex"01";
-
-        vm.prank(address(entryPoint));
-        (bytes memory context,) = hub.validatePaymasterUserOp(userOp, keccak256("hash"), MAX_COST);
-
-        // postOpReverted with cost exceeding remaining solidarity — MUST NOT revert
-        vm.prank(address(entryPoint));
-        hub.postOp(IPaymaster.PostOpMode.postOpReverted, context, MAX_COST + 1, 1);
-
-        // Solidarity should be fully drained (clamped deduction)
-        PaymasterHub.SolidarityFund memory fund = hub.getSolidarityFund();
-        assertEq(fund.balance, 0, "Solidarity should be fully drained");
-
-        // Daily counter should be refunded
-        PaymasterHub.OnboardingConfig memory onboarding = hub.getOnboardingConfig();
-        assertEq(onboarding.attemptsToday, 0, "Daily counter should be refunded in fallback");
-    }
-
-    /// @notice postOpReverted with depleted solidarity fund does NOT revert for org deploy
-    function testOrgDeployPostOpRevertedDepletedSolidarity() public {
-        address deployer = address(0xDE);
-        // Donate minimal solidarity — just enough for validation
-        hub.donateToSolidarity{value: MAX_COST}();
-        vm.prank(poaManager);
-        hub.unpauseSolidarityDistribution();
-        vm.prank(poaManager);
-        hub.setOrgDeployConfig(uint128(MAX_COST), 100, 2, true, deployer);
-
-        address sender = address(new DummySender());
-        bytes memory pmData = _buildPaymasterData(bytes32(0), SUBJECT_TYPE_ORG_DEPLOY, bytes32(0), RULE_ID_GENERIC);
-        bytes memory callData = _buildOrgDeployCallData(deployer);
-        PackedUserOperation memory userOp = _buildUserOp(sender, callData, pmData);
-
-        vm.prank(address(entryPoint));
-        (bytes memory context,) = hub.validatePaymasterUserOp(userOp, keccak256("hash"), MAX_COST);
-
-        // postOpReverted with cost exceeding remaining solidarity — MUST NOT revert
-        vm.prank(address(entryPoint));
-        hub.postOp(IPaymaster.PostOpMode.postOpReverted, context, MAX_COST + 1, 1);
-
-        // Solidarity should be fully drained
-        PaymasterHub.SolidarityFund memory fund = hub.getSolidarityFund();
-        assertEq(fund.balance, 0, "Solidarity should be fully drained");
-
-        // Per-account counter should be refunded (was incremented in validation)
-        assertEq(hub.getOrgDeployCount(sender), 0, "Per-account counter should be refunded");
-
-        // Daily counter should be refunded
-        PaymasterHub.OrgDeployConfig memory config = hub.getOrgDeployConfig();
-        assertEq(config.attemptsToday, 0, "Daily counter should be refunded");
-    }
-
-    /// @notice postOpReverted partial deduction — solidarity has some but not enough
-    function testOnboardingPostOpRevertedPartialDeduction() public {
-        uint256 partialAmount = 30_000;
-        hub.donateToSolidarity{value: MAX_COST + partialAmount}();
-        vm.prank(poaManager);
-        hub.unpauseSolidarityDistribution();
-        vm.prank(poaManager);
-        hub.setOnboardingConfig(uint128(MAX_COST), 10, 0, true, address(0));
-
-        address newAccount = address(0xbeef);
-        bytes memory pmData = _buildPaymasterData(bytes32(0), SUBJECT_TYPE_POA_ONBOARDING, bytes32(0), RULE_ID_GENERIC);
-        PackedUserOperation memory userOp = _buildUserOp(newAccount, "", pmData);
-        userOp.initCode = hex"01";
-
-        vm.prank(address(entryPoint));
-        (bytes memory context,) = hub.validatePaymasterUserOp(userOp, keccak256("hash"), MAX_COST);
-
-        // Validation consumed nothing from balance. Fund has MAX_COST + partialAmount.
-        // postOpReverted with cost = MAX_COST + partialAmount + 1 (exceeds fund)
-        vm.prank(address(entryPoint));
-        hub.postOp(IPaymaster.PostOpMode.postOpReverted, context, uint256(MAX_COST) + partialAmount + 1, 1);
-
-        PaymasterHub.SolidarityFund memory fund = hub.getSolidarityFund();
-        assertEq(fund.balance, 0, "Solidarity should be drained to 0 (partial deduction)");
-    }
-
-    /// @notice postOpReverted partial deduction for org deploy
-    function testOrgDeployPostOpRevertedPartialDeduction() public {
-        address deployer = address(0xDE);
-        uint256 partialAmount = 30_000;
-        hub.donateToSolidarity{value: MAX_COST + partialAmount}();
-        vm.prank(poaManager);
-        hub.unpauseSolidarityDistribution();
-        vm.prank(poaManager);
-        hub.setOrgDeployConfig(uint128(MAX_COST), 100, 2, true, deployer);
-
-        address sender = address(new DummySender());
-        bytes memory pmData = _buildPaymasterData(bytes32(0), SUBJECT_TYPE_ORG_DEPLOY, bytes32(0), RULE_ID_GENERIC);
-        bytes memory callData = _buildOrgDeployCallData(deployer);
-        PackedUserOperation memory userOp = _buildUserOp(sender, callData, pmData);
-
-        vm.prank(address(entryPoint));
-        (bytes memory context,) = hub.validatePaymasterUserOp(userOp, keccak256("hash"), MAX_COST);
-
-        vm.prank(address(entryPoint));
-        hub.postOp(IPaymaster.PostOpMode.postOpReverted, context, uint256(MAX_COST) + partialAmount + 1, 1);
-
-        PaymasterHub.SolidarityFund memory fund = hub.getSolidarityFund();
-        assertEq(fund.balance, 0, "Solidarity should be drained to 0 (partial deduction)");
-        assertEq(hub.getOrgDeployCount(sender), 0, "Per-account counter should be refunded");
     }
 
     /// @notice orgDeployer set to address(0) makes all deploys fail
@@ -2384,349 +2263,185 @@ contract PaymasterHubSolidarityTest is Test {
         vm.expectRevert(PaymasterHubErrors.InsufficientFunds.selector);
         hub.validatePaymasterUserOp(userOp, keccak256("hash"), 2 ether);
     }
-}
 
-/*══════════════════════════════════════════════════════════════════
-    Harness-based tests for _checkOrgBalance and _checkSolidarityAccess
-══════════════════════════════════════════════════════════════════*/
-
-contract PaymasterHubHarness is PaymasterHub {
-    function exposed_checkOrgBalance(bytes32 orgId, uint256 maxCost) external returns (uint256 reserved) {
-        return _checkOrgBalance(orgId, maxCost);
-    }
-
-    /// @dev M-05: the access check now reserves per-org solidarity and returns the reserved amount.
-    ///      Delegatecalls PaymasterFinanceLib (same code path the hub uses in validation).
-    function exposed_checkSolidarityAccess(bytes32 orgId, uint256 maxCost) external returns (uint256 reserved) {
-        return PaymasterFinanceLib.checkSolidarityAccessAndReserve(orgId, maxCost);
-    }
-}
-
-contract PaymasterHubBalanceCheckTest is Test {
-    PaymasterHubHarness public hub;
-    MockEntryPoint public entryPoint;
-    MockHats public hats;
-
-    address public poaManager = address(0x1);
-    address public orgAdmin = address(0x2);
-    address public user1 = address(0x3);
-
-    uint256 constant ADMIN_HAT = 1;
-    uint256 constant OPERATOR_HAT = 2;
-
-    bytes32 constant ORG_A = keccak256("ORG_A");
-
-    function setUp() public {
-        entryPoint = new MockEntryPoint();
-        hats = new MockHats();
-
-        PaymasterHubHarness implementation = new PaymasterHubHarness();
-        bytes memory initData =
-            abi.encodeWithSelector(PaymasterHub.initialize.selector, address(entryPoint), address(hats), poaManager);
-        ERC1967Proxy proxy = new ERC1967Proxy(address(implementation), initData);
-        hub = PaymasterHubHarness(payable(address(proxy)));
-
-        hats.mintHat(ADMIN_HAT, orgAdmin);
-        hats.mintHat(OPERATOR_HAT, orgAdmin);
-
-        vm.deal(poaManager, 100 ether);
-        vm.deal(user1, 100 ether);
-
-        vm.startPrank(poaManager);
-        hub.registerOrg(ORG_A, ADMIN_HAT, OPERATOR_HAT);
-        hub.unpauseSolidarityDistribution();
+    function _orgOp(bytes32 orgId) private returns (PackedUserOperation memory) {
+        bytes32 subject = bytes32(uint256(uint160(user1)));
+        bytes32 key = keccak256(abi.encodePacked(SUBJECT_TYPE_ACCOUNT, subject));
+        address target = address(0x9999);
+        bytes4 selector = 0xdeadbeef;
+        vm.startPrank(orgAdmin);
+        hub.setBudget(orgId, key, 1 ether, 1 days);
+        hub.setRule(orgId, target, selector, true, 0);
         vm.stopPrank();
-
-        // Fund solidarity so grace-period checks pass the balance requirement
-        hub.donateToSolidarity{value: 10 ether}();
+        return _buildUserOp(
+            user1,
+            abi.encodeWithSelector(bytes4(0xb61d27f6), target, uint256(0), abi.encodeWithSelector(selector)),
+            _buildPaymasterData(orgId, SUBJECT_TYPE_ACCOUNT, subject, RULE_ID_GENERIC)
+        );
     }
 
-    /*──────────── _checkOrgBalance: grace period tests ────────────*/
-
-    function testCheckOrgBalance_ZeroDeposit_InGrace_Passes() public {
-        // Core fix: zero-deposit org in grace period should NOT revert
-        hub.exposed_checkOrgBalance(ORG_A, 0.001 ether);
+    function _assertLiquidity(uint256 orgs, uint256 fund) private view {
+        (bool ready, uint256 orgClaims, uint256 fundClaims, uint256 deposit) = hub.getLiquidity();
+        assertTrue(ready);
+        assertEq(orgClaims, orgs);
+        assertEq(fundClaims, fund);
+        assertGe(deposit, orgClaims + fundClaims);
     }
 
-    function testCheckOrgBalance_ZeroDeposit_PostGrace_Reverts() public {
-        vm.warp(block.timestamp + 91 days);
-
-        vm.expectRevert(PaymasterHubErrors.InsufficientOrgBalance.selector);
-        hub.exposed_checkOrgBalance(ORG_A, 0.001 ether);
-    }
-
-    function testCheckOrgBalance_ZeroDeposit_InGrace_DistributionPaused_Reverts() public {
+    function testPooledPrefundsAcrossSponsorshipModesAndWithdrawals() public {
+        address deployer = address(0xDE);
+        hub.donateToSolidarity{value: 3 * MAX_COST + 1}();
         vm.prank(poaManager);
-        hub.pauseSolidarityDistribution();
+        hub.setOnboardingConfig(uint128(MAX_COST), 10, 0, true, address(0));
+        vm.prank(poaManager);
+        hub.setOrgDeployConfig(uint128(MAX_COST), 10, 2, true, deployer);
+        PackedUserOperation memory deployOp = _buildUserOp(
+            address(new DummySender()),
+            _buildOrgDeployCallData(deployer),
+            _buildPaymasterData(bytes32(0), SUBJECT_TYPE_ORG_DEPLOY, bytes32(0), RULE_ID_GENERIC)
+        );
+        PackedUserOperation memory orgOp = _orgOp(ORG_ALPHA);
+        PackedUserOperation memory onboardingOp = _onboardingOp(user2);
+        entryPoint.prefund(hub, orgOp, MAX_COST);
+        bytes memory onboardingContext = entryPoint.prefund(hub, onboardingOp, MAX_COST);
+        bytes memory deployContext = entryPoint.prefund(hub, deployOp, MAX_COST);
+        _assertLiquidity(0, 1);
 
-        // Even in grace, paused distribution means org must cover 100% from deposits
-        vm.expectRevert(PaymasterHubErrors.InsufficientOrgBalance.selector);
-        hub.exposed_checkOrgBalance(ORG_A, 0.001 ether);
+        // Unallocated EntryPoint ETH belongs to neither pool. It cannot authorize
+        // another org subsidy, even though EntryPoint can accept another prefund.
+        entryPoint.depositTo{value: MAX_COST}(address(hub));
+        PackedUserOperation memory anotherOrgOp = _orgOp(ORG_BETA);
+        vm.expectRevert(PaymasterHubErrors.InsufficientFunds.selector);
+        entryPoint.prefund(hub, anotherOrgOp, MAX_COST);
+
+        vm.prank(poaManager);
+        hub.withdrawSolidarity(payable(user1), 1);
+        _assertLiquidity(0, 0);
+
+        // Canonical v0.7 can finish without calling postOp. An omitted callback leaves
+        // the org subsidy charged. A normally reverted operation receives a bounded rebate.
+        entryPoint.finish(hub, onboardingContext, IPaymaster.PostOpMode.opReverted, 40_000, 0, MAX_COST - 40_000);
+        entryPoint.finish(hub, deployContext, IPaymaster.PostOpMode.opSucceeded, 50_000, 1, 0);
+        _assertLiquidity(0, 60_000);
+        assertEq(hub.getOrgFinancials(ORG_ALPHA).solidarityUsedThisPeriod, MAX_COST);
     }
 
-    function testCheckOrgBalance_SufficientDeposit_PassesImmediately() public {
+    function testCrossOrgFundingClaimsAndFeeRoom() public {
+        uint256 deposit = 0.003 ether;
         vm.prank(user1);
-        hub.depositForOrg{value: 1 ether}(ORG_A);
-
-        // Deposit covers maxCost entirely — returns without hitting grace check
-        hub.exposed_checkOrgBalance(ORG_A, 0.5 ether);
+        hub.depositForOrg{value: deposit}(ORG_ALPHA);
+        vm.prank(user2);
+        hub.depositForOrg{value: deposit}(ORG_BETA);
+        PackedUserOperation memory orgOp = _orgOp(ORG_ALPHA);
+        bytes memory context = entryPoint.prefund(hub, orgOp, deposit - 1);
+        _assertLiquidity(deposit + 1, 0);
+        vm.prank(orgAdmin);
+        hub.withdrawOrgDeposit(ORG_BETA, payable(user2), deposit);
+        entryPoint.finish(hub, context, IPaymaster.PostOpMode.opSucceeded, deposit - 1, 0, 0);
+        _assertLiquidity(0, 1);
+        assertEq(hub.getOrgFinancials(ORG_ALPHA).spent, deposit);
     }
 
-    function testCheckOrgBalance_ExactDeposit_Passes() public {
+    function testSolidarityPeriodSurvivesThresholdCrossingAfterSubsidy() public {
+        hub.donateToSolidarity{value: MAX_COST}();
+        entryPoint.prefund(hub, _orgOp(ORG_ALPHA), MAX_COST);
+        uint32 start = hub.getOrgFinancials(ORG_ALPHA).periodStart;
+        vm.warp(block.timestamp + 1 days);
         vm.prank(user1);
-        hub.depositForOrg{value: 0.5 ether}(ORG_A);
-
-        hub.exposed_checkOrgBalance(ORG_A, 0.5 ether);
+        hub.depositForOrg{value: 0.003 ether}(ORG_ALPHA);
+        PaymasterHub.OrgFinancials memory financials = hub.getOrgFinancials(ORG_ALPHA);
+        assertEq(financials.periodStart, start);
+        assertEq(financials.solidarityUsedThisPeriod, MAX_COST);
     }
 
-    function testCheckOrgBalance_PartialDeposit_InGrace_Passes() public {
-        // Partial deposit (>0 but < maxCost) — hits partial coverage path
-        vm.prank(user1);
-        hub.depositForOrg{value: 0.001 ether}(ORG_A);
+    function testLensSharesFundingAndPeriodPolicy() public {
+        PackedUserOperation memory op = _orgOp(ORG_ALPHA);
+        entryPoint.depositTo{value: MAX_COST}(address(hub));
+        (bool valid, string memory reason) = lens.wouldValidate(ORG_ALPHA, op, MAX_COST);
+        assertFalse(valid);
+        assertEq(reason, "InsufficientFunds");
 
-        hub.exposed_checkOrgBalance(ORG_A, 0.01 ether);
+        hub.donateToSolidarity{value: MAX_COST}();
+        (valid, reason) = lens.wouldValidate(ORG_ALPHA, op, MAX_COST);
+        assertTrue(valid, reason);
+
+        PaymasterHub.GracePeriodConfig memory grace = hub.getGracePeriodConfig();
+        vm.prank(poaManager);
+        hub.setGracePeriodConfig(180, grace.maxSpendDuringGrace, grace.minDepositRequired);
+        entryPoint.prefund(hub, op, MAX_COST);
+        (bool inGrace, uint128 remaining,,) = lens.getOrgGraceStatus(ORG_ALPHA);
+        assertTrue(inGrace);
+        assertEq(remaining, grace.maxSpendDuringGrace - MAX_COST);
+        vm.warp(block.timestamp + 90 days);
+        (inGrace, remaining,,) = lens.getOrgGraceStatus(ORG_ALPHA);
+        assertTrue(inGrace);
+        assertEq(remaining, grace.maxSpendDuringGrace);
     }
 
-    function testCheckOrgBalance_PartialDeposit_PostGrace_Passes() public {
-        // Partial deposit post-grace still passes (solidarity covers rest)
-        vm.prank(user1);
-        hub.depositForOrg{value: 0.003 ether}(ORG_A);
-
-        vm.warp(block.timestamp + 91 days);
-
-        hub.exposed_checkOrgBalance(ORG_A, 0.005 ether);
-    }
-
-    function testCheckOrgBalance_ZeroMaxCost_Passes() public {
-        // Edge case: zero maxCost always passes (depositAvailable >= 0)
-        hub.exposed_checkOrgBalance(ORG_A, 0);
-    }
-
-    function testFuzz_CheckOrgBalance_GracePeriod(uint128 deposit, uint128 maxCost, uint64 timeElapsed) public {
-        deposit = uint128(bound(deposit, 0, 10 ether));
-        maxCost = uint128(bound(maxCost, 1, 1 ether));
-        timeElapsed = uint64(bound(timeElapsed, 0, 180 days));
-
-        if (deposit > 0) {
-            vm.deal(user1, uint256(deposit));
-            vm.prank(user1);
-            hub.depositForOrg{value: deposit}(ORG_A);
-        }
-
-        vm.warp(block.timestamp + timeElapsed);
-
-        bool inGrace = timeElapsed < 90 days;
-        bool depositCovers = deposit >= maxCost;
-        bool hasDeposit = deposit > 0;
-
-        PaymasterHub.SolidarityFund memory solidarity = hub.getSolidarityFund();
-        bool paused = solidarity.distributionPaused;
-
-        if (paused) {
-            if (depositCovers) {
-                hub.exposed_checkOrgBalance(ORG_A, maxCost);
-            } else {
-                vm.expectRevert(PaymasterHubErrors.InsufficientOrgBalance.selector);
-                hub.exposed_checkOrgBalance(ORG_A, maxCost);
+    function testHubAndLensApplyCallbackGasBounds() public {
+        PackedUserOperation memory op = _orgOp(ORG_ALPHA);
+        hub.donateToSolidarity{value: MAX_COST}();
+        uint128[2] memory limits = [uint128(79_999), uint128(150_001)];
+        bytes4[2] memory failures =
+            [PaymasterHubErrors.PostOpGasTooLow.selector, PaymasterHubErrors.PostOpGasTooHigh.selector];
+        string[2] memory reasons = ["PostOpGasTooLow", "PostOpGasTooHigh"];
+        for (uint256 i; i < limits.length; ++i) {
+            for (uint256 j; j < 16; ++j) {
+                op.paymasterAndData[36 + j] = bytes16(limits[i])[j];
             }
-        } else if (depositCovers) {
-            hub.exposed_checkOrgBalance(ORG_A, maxCost);
-        } else if (hasDeposit) {
-            // Partial coverage — passes (solidarity covers rest)
-            hub.exposed_checkOrgBalance(ORG_A, maxCost);
-        } else if (inGrace) {
-            // Zero deposit, in grace — the fix: should pass
-            hub.exposed_checkOrgBalance(ORG_A, maxCost);
-        } else {
-            // Zero deposit, post grace — should revert
-            vm.expectRevert(PaymasterHubErrors.InsufficientOrgBalance.selector);
-            hub.exposed_checkOrgBalance(ORG_A, maxCost);
+            (bool valid, string memory reason) = lens.wouldValidate(ORG_ALPHA, op, MAX_COST);
+            assertFalse(valid);
+            assertEq(reason, reasons[i]);
+            vm.expectRevert(failures[i]);
+            entryPoint.prefund(hub, op, MAX_COST);
         }
     }
 
-    /*──────────── _checkSolidarityAccess: comprehensive tests ────────────*/
-
-    function testCheckSolidarityAccess_InGrace_ZeroDeposit_Passes() public {
-        // Grace period with zero deposit — only spending limit matters.
-        // M-05: the access check now reserves solidarity (mutating), so this is no longer view.
-        hub.exposed_checkSolidarityAccess(ORG_A, 0.001 ether);
-    }
-
-    function testCheckSolidarityAccess_InGrace_ExceedsMaxSpend_Reverts() public {
-        PaymasterHub.GracePeriodConfig memory grace = hub.getGracePeriodConfig();
-
-        vm.expectRevert(PaymasterHubErrors.GracePeriodSpendLimitReached.selector);
-        hub.exposed_checkSolidarityAccess(ORG_A, grace.maxSpendDuringGrace + 1);
-    }
-
-    function testCheckSolidarityAccess_PostGrace_BelowMinDeposit_Reverts() public {
-        vm.warp(block.timestamp + 91 days);
-
-        // No deposit — below min required
-        vm.expectRevert(PaymasterHubErrors.InsufficientDepositForSolidarity.selector);
-        hub.exposed_checkSolidarityAccess(ORG_A, 0.001 ether);
-    }
-
-    function testCheckSolidarityAccess_PostGrace_WithMinDeposit_Passes() public {
-        vm.prank(user1);
-        hub.depositForOrg{value: 0.003 ether}(ORG_A);
-
-        vm.warp(block.timestamp + 91 days);
-
-        hub.exposed_checkSolidarityAccess(ORG_A, 0.001 ether);
-    }
-
-    function testCheckSolidarityAccess_Banned_Reverts() public {
+    function testSettlementUsesValidationFeeRate() public {
+        hub.depositForOrg{value: 1 ether}(ORG_ALPHA);
+        bytes memory context = entryPoint.prefund(hub, _orgOp(ORG_ALPHA), MAX_COST);
+        uint16 oldRate = hub.getSolidarityFund().feePercentageBps;
         vm.prank(poaManager);
-        hub.setBanFromSolidarity(ORG_A, true);
-
-        vm.expectRevert(PaymasterHubErrors.OrgIsBanned.selector);
-        hub.exposed_checkSolidarityAccess(ORG_A, 0.001 ether);
+        hub.setSolidarityFee(1_000);
+        entryPoint.finish(hub, context, IPaymaster.PostOpMode.opSucceeded, MAX_COST, 0, 0);
+        uint256 fee = MAX_COST * oldRate / 10_000;
+        _assertLiquidity(1 ether - MAX_COST - fee, fee);
     }
 
-    function testCheckSolidarityAccess_DistributionPaused_SkipsChecks() public {
+    function testLegacyLiquidityActivationRequiresManagerAndBacking() public {
+        vm.prank(user1);
+        hub.depositForOrg{value: 1 ether}(ORG_ALPHA);
+        hub.donateToSolidarity{value: 1 ether}();
+        bytes32 slot = keccak256(abi.encode(uint256(keccak256("poa.paymasterhub.liquidity")) - 1));
+        vm.store(address(hub), slot, bytes32(0));
+        vm.store(address(hub), bytes32(uint256(slot) + 1), bytes32(0));
+
+        vm.prank(orgAdmin);
+        vm.expectRevert(PaymasterLiquidityLib.AccountingNotInitialized.selector);
+        hub.withdrawOrgDeposit(ORG_ALPHA, payable(user1), 1);
+        bytes32[] memory orgs = new bytes32[](3);
+        orgs[0] = ORG_ALPHA;
+        orgs[1] = ORG_BETA;
+        orgs[2] = ORG_GAMMA;
+        for (uint256 i; i < orgs.length; ++i) {
+            for (uint256 j = i + 1; j < orgs.length; ++j) {
+                if (orgs[i] > orgs[j]) (orgs[i], orgs[j]) = (orgs[j], orgs[i]);
+            }
+        }
+        bytes32 digest = keccak256(abi.encode(block.chainid, address(hub), address(entryPoint), uint256(1 ether)));
+        for (uint256 i; i < orgs.length; ++i) {
+            digest = keccak256(abi.encode(digest, orgs[i], orgs[i] == ORG_ALPHA ? uint256(1 ether) : 0, uint256(0)));
+        }
+        vm.expectRevert(PaymasterHubErrors.NotPoaManager.selector);
+        hub.initializeLiquidity(orgs, digest);
         vm.prank(poaManager);
-        hub.pauseSolidarityDistribution();
-
-        // When paused, _checkSolidarityAccess returns immediately (skips all checks)
-        hub.exposed_checkSolidarityAccess(ORG_A, 0.001 ether);
-    }
-
-    /*──────────── Combined flow: both checks in sequence ────────────*/
-
-    function testBothChecks_ZeroDeposit_InGrace_BothPass() public {
-        // Simulate the validatePaymasterUserOp call order
-        hub.exposed_checkOrgBalance(ORG_A, 0.001 ether);
-        hub.exposed_checkSolidarityAccess(ORG_A, 0.001 ether);
-    }
-
-    function testBothChecks_ZeroDeposit_PostGrace_BalanceReverts() public {
-        vm.warp(block.timestamp + 91 days);
-
-        // Balance check fails first (same order as validatePaymasterUserOp)
-        vm.expectRevert(PaymasterHubErrors.InsufficientOrgBalance.selector);
-        hub.exposed_checkOrgBalance(ORG_A, 0.001 ether);
-    }
-
-    function testBothChecks_WithDeposit_PostGrace_BothPass() public {
-        vm.prank(user1);
-        hub.depositForOrg{value: 0.003 ether}(ORG_A);
-
-        vm.warp(block.timestamp + 91 days);
-
-        // Note: _checkOrgBalance now reserves maxCost in org.spent for bundle safety,
-        // so we must check solidarity BEFORE balance (or use a small maxCost).
-        // In the real flow, _checkSolidarityAccess runs before reservation takes effect
-        // because _checkOrgBalance reserves at the end.
-        hub.exposed_checkSolidarityAccess(ORG_A, 0.001 ether);
-        hub.exposed_checkOrgBalance(ORG_A, 0.001 ether);
-    }
-
-    function testBothChecks_GraceEdge_ExactlyAtExpiry() public {
-        PaymasterHub.GracePeriodConfig memory grace = hub.getGracePeriodConfig();
-        PaymasterHub.OrgConfig memory config = hub.getOrgConfig(ORG_A);
-
-        // Warp to exact expiry boundary
-        uint256 graceEndTime = config.registeredAt + (uint256(grace.initialGraceDays) * 1 days);
-        vm.warp(graceEndTime);
-
-        // At exact boundary: block.timestamp == graceEndTime, NOT < graceEndTime
-        // So inInitialGrace is false — should revert
-        vm.expectRevert(PaymasterHubErrors.InsufficientOrgBalance.selector);
-        hub.exposed_checkOrgBalance(ORG_A, 0.001 ether);
-    }
-
-    function testBothChecks_GraceEdge_OneSecondBefore() public {
-        PaymasterHub.GracePeriodConfig memory grace = hub.getGracePeriodConfig();
-        PaymasterHub.OrgConfig memory config = hub.getOrgConfig(ORG_A);
-
-        uint256 graceEndTime = config.registeredAt + (uint256(grace.initialGraceDays) * 1 days);
-        vm.warp(graceEndTime - 1);
-
-        // One second before expiry — still in grace
-        hub.exposed_checkOrgBalance(ORG_A, 0.001 ether);
-    }
-
-    /*──────────── _checkOrgBalance: reservation return value ────────────*/
-
-    function testCheckOrgBalance_ReturnsZeroForGracePath() public {
-        // Grace org with zero deposits should return reserved=0
-        uint256 reserved = hub.exposed_checkOrgBalance(ORG_A, 0.001 ether);
-        assertEq(reserved, 0, "Grace+zero-deposit should return 0 reserved");
-    }
-
-    function testCheckOrgBalance_ReturnsMaxCostForFundedOrg() public {
-        // Deposit so org has funds
-        vm.prank(user1);
-        hub.depositForOrg{value: 0.1 ether}(ORG_A);
-
-        uint256 reserved = hub.exposed_checkOrgBalance(ORG_A, 0.005 ether);
-        assertEq(reserved, 0.005 ether, "Funded org should return maxCost as reserved");
-    }
-
-    function testCheckOrgBalance_ReturnsMaxCostWhenPaused() public {
-        vm.prank(user1);
-        hub.depositForOrg{value: 0.1 ether}(ORG_A);
-
+        vm.expectRevert(PaymasterAdminLib.InvalidReconciliation.selector);
+        hub.initializeLiquidity(orgs, bytes32(0));
         vm.prank(poaManager);
-        hub.pauseSolidarityDistribution();
-
-        uint256 reserved = hub.exposed_checkOrgBalance(ORG_A, 0.005 ether);
-        assertEq(reserved, 0.005 ether, "Paused path should return maxCost as reserved");
-    }
-
-    /*──────────── Reservation increments org.spent correctly ────────────*/
-
-    function testCheckOrgBalance_ReservationIncrementsSpent() public {
-        vm.prank(user1);
-        hub.depositForOrg{value: 0.1 ether}(ORG_A);
-
-        PaymasterHub.OrgFinancials memory before_ = hub.getOrgFinancials(ORG_A);
-
-        hub.exposed_checkOrgBalance(ORG_A, 0.005 ether);
-
-        PaymasterHub.OrgFinancials memory after_ = hub.getOrgFinancials(ORG_A);
-        assertEq(after_.spent - before_.spent, 0.005 ether, "checkOrgBalance should increment org.spent by maxCost");
-    }
-
-    function testCheckOrgBalance_GracePathNoSpentIncrease() public {
-        PaymasterHub.OrgFinancials memory before_ = hub.getOrgFinancials(ORG_A);
-
-        hub.exposed_checkOrgBalance(ORG_A, 0.001 ether);
-
-        PaymasterHub.OrgFinancials memory after_ = hub.getOrgFinancials(ORG_A);
-        assertEq(after_.spent, before_.spent, "Grace+zero-deposit should not increment org.spent");
-    }
-
-    function testCheckOrgBalance_MultipleReservationsStack() public {
-        vm.prank(user1);
-        hub.depositForOrg{value: 0.1 ether}(ORG_A);
-
-        hub.exposed_checkOrgBalance(ORG_A, 0.01 ether);
-        hub.exposed_checkOrgBalance(ORG_A, 0.02 ether);
-        hub.exposed_checkOrgBalance(ORG_A, 0.03 ether);
-
-        PaymasterHub.OrgFinancials memory fin = hub.getOrgFinancials(ORG_A);
-        assertEq(fin.spent, 0.06 ether, "Multiple reservations should stack in org.spent");
-    }
-
-    /*──────────── Fuzz: reservation return value matches org.spent delta ────────────*/
-
-    function testFuzz_CheckOrgBalance_ReturnMatchesDelta(uint128 deposit, uint128 maxCost) public {
-        vm.assume(deposit > 0 && deposit <= 10 ether);
-        vm.assume(maxCost > 0 && maxCost <= deposit);
-
-        vm.prank(user1);
-        hub.depositForOrg{value: deposit}(ORG_A);
-
-        PaymasterHub.OrgFinancials memory before_ = hub.getOrgFinancials(ORG_A);
-
-        uint256 reserved = hub.exposed_checkOrgBalance(ORG_A, maxCost);
-
-        PaymasterHub.OrgFinancials memory after_ = hub.getOrgFinancials(ORG_A);
-        uint256 delta = after_.spent - before_.spent;
-
-        assertEq(reserved, delta, "Return value should equal org.spent delta");
-        assertEq(reserved, maxCost, "Funded org should reserve full maxCost");
+        hub.initializeLiquidity(orgs, digest);
+        _assertLiquidity(1 ether, 1 ether);
+        vm.prank(poaManager);
+        vm.expectRevert(PaymasterLiquidityLib.AccountingAlreadyInitialized.selector);
+        hub.initializeLiquidity(orgs, digest);
     }
 }

@@ -191,6 +191,7 @@ contract AccessV2AcceptanceTest is Test {
         _gov(address(pt), abi.encodeCall(ParticipationToken.setMembershipAuthority, (address(auth))));
         _gov(address(qj), abi.encodeCall(QuickJoin.setMembershipAuthority, (address(auth))));
         _gov(address(pt), abi.encodeCall(ParticipationToken.setTaskManager, (address(tm))));
+        _gov(address(pt), abi.encodeCall(ParticipationToken.setIssuanceLimits, (1000e18, 100e18)));
         _gov(
             address(dd),
             abi.encodeCall(
@@ -559,6 +560,7 @@ contract AccessV2AcceptanceTest is Test {
         // The second org's Executor is THIS test contract (so it can seed + bind directly).
         orgReg.registerOrg(ORG2, address(this), bytes("Adopted"), bytes32(0));
         orgReg.registerHatsTree(ORG2, DOMAIN2 << 224, new uint256[](0));
+        legacyHats.mintHat(DOMAIN2 << 224, address(this));
 
         MembershipAuthority auth2 = MembershipAuthority(
             _proxy(

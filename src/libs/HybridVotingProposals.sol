@@ -3,6 +3,8 @@ pragma solidity ^0.8.30;
 
 import "../HybridVoting.sol";
 import "./VotingErrors.sol";
+import {HybridVotingCore} from "./HybridVotingCore.sol";
+import {BallotPolicy} from "./BallotPolicy.sol";
 import "./VotingMath.sol";
 import "./ValidationLib.sol";
 import {IExecutor} from "../Executor.sol";
@@ -60,7 +62,7 @@ library HybridVotingProposals {
 
     /// @notice V2 proposal creation with per-proposal quorum override and/or equalWeight tally.
     /// @dev Auth (onlyCreator) + pause are enforced by the facade. Rules (PLAN §1.5, H-2):
-    ///      overrides/equalWeight are restricted-only; executable proposals raise-only; equalWeight
+    ///      overrides/equalWeight are restricted to signaling polls; equalWeight
     ///      snapshots a single synthetic DIRECT class instead of the org classes.
     function createProposalV2(
         bytes calldata title,
@@ -155,9 +157,29 @@ library HybridVotingProposals {
         // and gates on pollHatIds (resolved via the hatIds-as-subject-ids fallback in the tally).
         // Behaviour-neutral for the legacy path, which never reads either mapping.
         l.proposalCreatedAt[id] = uint64(block.timestamp);
+        BallotPolicy.snapshot(
+            id,
+            l.thresholdPct,
+            l.quorum,
+            address(l.executor),
+            l.membershipAuthority,
+            isExecuting,
+            p.restricted,
+            minutesDuration,
+            numOptions,
+            isExecuting ? batches[numOptions - 1].length : 0,
+            endTs
+        );
         if (!equalWeight) {
             for (uint256 c; c < classCount;) {
                 l.proposalClassSubjects[id][c] = l.classSubject[l.classIdOfIdx[c]];
+                if (isExecuting) {
+                    HybridVoting.ClassConfig storage cls = p.classesSnapshot[c];
+                    BallotPolicy.checkSubjects(l.membershipAuthority, l.proposalClassSubjects[id][c], cls.hatIds);
+                    if (cls.strategy == HybridVoting.ClassStrategy.ERC20_BAL) {
+                        BallotPolicy.checkAsset(cls.asset, BallotPolicy.layout().snapshots[id].voteBlock);
+                    }
+                }
                 unchecked {
                     ++c;
                 }
@@ -165,6 +187,7 @@ library HybridVotingProposals {
         }
 
         if (isExecuting) {
+            BallotPolicy.layout().snapshots[id].electorateVersion = HybridVotingCore.electorateRevision(l, id);
             for (uint256 i; i < numOptions;) {
                 p.batches.push(batches[i]);
                 unchecked {

@@ -29,3 +29,8 @@ cache-zkr/
 out-zkr/
 out-production/
 cache-production/
+
+# Local Python bytecode from release tooling
+__pycache__/
+/.context/
+/script/config/.release-rehearsal-*/

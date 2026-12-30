@@ -57,17 +57,8 @@ contract MembershipAuthority is Initializable, IMembershipAuthority {
         Lib._requireRole(l, subject);
         if (l.membership[subject][msg.sender].accepted) revert AlreadyMember();
 
-        uint256 pid = l.pendingOf[subject][msg.sender];
-        if (pid != 0 && l.pending[pid].action == AccessV2Types.PendingKind.Offer) {
-            Lib.PendingRec storage p = l.pending[pid];
-            if (block.timestamp < p.activatesAt) revert NotYetActive(p.activatesAt);
-            if (!Lib._eligibleRole(l, subject, msg.sender)) revert NotClaimable();
-            Lib._requireManager(l, subject, p.actor, Lib.CAP_GRANT);
-            Lib._deletePending(l, pid);
-            emit PendingActionFinalized(pid);
-        } else {
-            if (!Lib._eligibleRole(l, subject, msg.sender)) revert NotClaimable();
-        }
+        Seed.consumeOffer(subject, msg.sender);
+        if (!Lib._eligibleRole(l, subject, msg.sender)) revert NotClaimable();
         Lib._flipOn(l, subject, msg.sender);
         emit RoleClaimed(subject, msg.sender);
     }
@@ -118,6 +109,7 @@ contract MembershipAuthority is Initializable, IMembershipAuthority {
         if (cfg.quorum == 0) revert WiringIncompatible();
         if (!Lib._isMember(l, cfg.voucherSubject, msg.sender)) revert NotAuthorizedManager();
 
+        bool wasLapsed = l.membership[subject][user].accepted && !Lib._eligibleRole(l, subject, user);
         uint64 epoch = l.vouchEpoch[subject];
         if (l.wearerVouchEpoch[subject][user] != epoch) {
             l.currentVouchCount[subject][user] = 0;
@@ -140,6 +132,9 @@ contract MembershipAuthority is Initializable, IMembershipAuthority {
         l.voucherRecordGen[subject][user][msg.sender] = gen;
         unchecked {
             l.currentVouchCount[subject][user] += 1;
+        }
+        if (wasLapsed && Lib._eligibleRole(l, subject, user)) {
+            l.membership[subject][user].acceptedAt = uint64(block.timestamp);
         }
         emit Vouched(subject, user, msg.sender);
     }
@@ -176,6 +171,9 @@ contract MembershipAuthority is Initializable, IMembershipAuthority {
             if (!Lib._isRegisteredEmailModule(l.executor, msg.sender)) revert NotRegisteredModule();
         }
         for (uint256 i; i < hatIds.length;) {
+            if (l.membership[hatIds[i]][wearer].accepted && !Lib._eligibleRole(l, hatIds[i], wearer)) {
+                l.membership[hatIds[i]][wearer].acceptedAt = uint64(block.timestamp);
+            }
             l.emailVerified[hatIds[i]][wearer] = true;
             emit EmailVerifiedSet(hatIds[i], wearer, true);
             unchecked {
@@ -188,9 +186,11 @@ contract MembershipAuthority is Initializable, IMembershipAuthority {
     function mintHat(uint256 subjectId, address user) external nonReentrant returns (bool) {
         Lib.Layout storage l = Lib.layout();
         if (msg.sender != l.executor) revert NotExecutor();
+        Lib._gateNonExecutor(l);
         Lib._requireRole(l, subjectId);
         if (user == address(0)) revert ZeroAddress();
         if (l.membership[subjectId][user].accepted) return true;
+        Seed.consumeOffer(subjectId, user);
         if (!Lib._eligibleRole(l, subjectId, user)) revert NotMember();
         Lib._flipOn(l, subjectId, user);
         emit RoleGranted(subjectId, user, msg.sender, false);
@@ -443,28 +443,32 @@ contract MembershipAuthority is Initializable, IMembershipAuthority {
 
     /// @inheritdoc IMembershipAuthority
     function activeMemberSince(address user, bytes32 permKey, bytes32 ctx) external view returns (uint64 earliest) {
+        return Lib.permittedSince(user, permKey, ctx);
+    }
+
+    function electorateVersion() external view returns (uint256) {
         Lib.Layout storage l = Lib.layout();
-        earliest = Lib.SENTINEL;
-        uint256[] storage ctxArr = l.subjectsWithKeyList[permKey][ctx];
-        for (uint256 i; i < ctxArr.length;) {
-            uint64 t = Lib._activeMemberSince(l, ctxArr[i], user);
-            if (t < earliest) earliest = t;
-            unchecked {
-                ++i;
+        uint256 digest = l.electorateVersion;
+        uint256[] storage rows = l.subjectsWithKeyList[AccessV2PermKeys.DD_VOTE][0];
+        for (uint256 i; i < rows.length; ++i) {
+            uint256 subject = rows[i];
+            if (Lib._positive(l.perm[subject][AccessV2PermKeys.DD_VOTE][0])) {
+                unchecked {
+                    digest += electorateVersion(subject);
+                }
             }
         }
-        if (ctx != bytes32(0)) {
-            uint256[] storage gArr = l.subjectsWithKeyList[permKey][bytes32(0)];
-            for (uint256 i; i < gArr.length;) {
-                uint256 sid = gArr[i];
-                if (l.subjectKeyIndex[permKey][ctx][sid] == 0) {
-                    uint64 t = Lib._activeMemberSince(l, sid, user);
-                    if (t < earliest) earliest = t;
-                }
-                unchecked {
-                    ++i;
-                }
-            }
+        return digest;
+    }
+
+    /// @notice Eligibility policy digest for a voting role or group, bounded by the group's role limit.
+    function electorateVersion(uint256 subject) public view returns (uint256 digest) {
+        Lib.Layout storage l = Lib.layout();
+        if (!l.subjects[subject].exists) return 0;
+        digest = uint256(keccak256(abi.encode(subject, l.subjectRevision[subject])));
+        uint256[] storage roles = l.groupRoles[subject];
+        for (uint256 i; i < roles.length; ++i) {
+            digest = uint256(keccak256(abi.encode(digest, roles[i], l.subjectRevision[roles[i]])));
         }
     }
 
@@ -524,6 +528,7 @@ contract MembershipAuthority is Initializable, IMembershipAuthority {
         returns (AccessV2Types.ActionReason reason, uint64 activatesAt, address lapsedCandidate)
     {
         Lib.Layout storage l = Lib.layout();
+        if (l.paused) return (AccessV2Types.ActionReason.Paused, 0, address(0));
         Lib.SubjectRec storage s = l.subjects[subject];
         if (!s.exists || s.kind != AccessV2Types.SubjectKind.Role) {
             return (AccessV2Types.ActionReason.UnknownSubject, 0, address(0));
@@ -534,7 +539,11 @@ contract MembershipAuthority is Initializable, IMembershipAuthority {
         if (pid != 0 && l.pending[pid].action == AccessV2Types.PendingKind.Offer) {
             uint64 at = l.pending[pid].activatesAt;
             if (block.timestamp < at) return (AccessV2Types.ActionReason.NotYetActive, at, address(0));
-        } else if (!Lib._eligibleRole(l, subject, user)) {
+            if (Lib._managerForPending(l, l.pending[pid], Lib.CAP_GRANT) == 0) {
+                return (AccessV2Types.ActionReason.ManagerRevoked, 0, address(0));
+            }
+        }
+        if (!Lib._eligibleRole(l, subject, user)) {
             return (AccessV2Types.ActionReason.NoRuleToClaim, 0, address(0));
         }
         if (s.maxMembers != 0 && s.memberCount >= s.maxMembers) {
@@ -574,6 +583,10 @@ contract MembershipAuthority is Initializable, IMembershipAuthority {
     }
 
     /// @inheritdoc IMembershipAuthority
+    function subjectDefaultAllow(uint256 subjectId) external view returns (bool) {
+        return Lib.layout().subjects[subjectId].defaultAllow;
+    }
+
     function getSubject(uint256 subjectId) external view returns (SubjectInfo memory) {
         Lib.SubjectRec storage s = Lib.layout().subjects[subjectId];
         return SubjectInfo({

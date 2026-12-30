@@ -9,6 +9,7 @@ import {Groth16VerifierV2} from "../../src/zkemail/vendor/Groth16VerifierV2.sol"
 import {PoaDKIMRegistry} from "../../src/zkemail/PoaDKIMRegistry.sol";
 import {ZkEmailProof, ZkEmailProofV2} from "../../src/zkemail/IVerifier.sol";
 import {OrgDeployer} from "../../src/OrgDeployer.sol";
+import {ReviewedRelease} from "../helpers/ReviewedRelease.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
 
@@ -63,7 +64,6 @@ abstract contract DeployInfraBase is Script {
     address internal constant GNOSIS_POA_MANAGER = 0x794fD39e75140ee1545B1B022E5486B7c863789b;
     address internal constant ARB_POA_MANAGER = 0xFF585Fae4A944cD173B19158C6FC5E08980b0815;
 
-    uint256 internal constant HYPERLANE_FEE = 0.005 ether;
     string internal constant VERSION = "v-zkemail-1";
 
     // DKIM key hashes (== circuit pubkeyHash). Validated 2026-06-24 (~/pop-zk-work/dkim-hash.mjs).
@@ -161,16 +161,14 @@ contract Step1_DeployInfraOnGnosis is DeployInfraBase {
 contract Step2_DeployInfraFromArbitrum is DeployInfraBase {
     function run() public {
         uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
-        address sender = vm.addr(key);
         PoaManagerHub hub = PoaManagerHub(payable(ARB_HUB));
-        require(hub.owner() == sender, "Sender must own the Hub");
-        require(sender.balance >= HYPERLANE_FEE, "need >= 0.005 ETH on Arbitrum for the Hyperlane msg");
+        // The checked release executes through the owning timelock after handoff.
 
         console.log("\n=== Step 2: DD-deploy ZK infra on Arbitrum + seed keys + wire both chains ===");
         vm.startBroadcast(key);
         (address dv, address ev, address reg) = _deployInfra();
         _seedKeys(PoaDKIMRegistry(reg));
-        hub.adminCallCrossChain{value: HYPERLANE_FEE}(ORG_DEPLOYER, _setInfraCalldata(dv, ev, reg));
+        ReviewedRelease.admin(hub, ORG_DEPLOYER, _setInfraCalldata(dv, ev, reg));
         vm.stopBroadcast();
 
         require(_readAddr(ORG_DEPLOYER, _domainVerifierSlot()) == dv, "arb: domain verifier not wired");
@@ -222,7 +220,7 @@ contract SimInfraArbitrum is DeployInfraBase {
         // Prereq: setZkEmailInfrastructure only exists on the ZK-aware OrgDeployer impl — the protocol
         // upgrade runs first in the real sequence, so apply it in-sim (DD impl + cross-chain beacon swap).
         address odImpl = _ddDeploy("OrgDeployer", type(OrgDeployer).creationCode);
-        hub.upgradeBeaconCrossChain{value: HYPERLANE_FEE}("OrgDeployer", odImpl, VERSION);
+        ReviewedRelease.upgrade(hub, "OrgDeployer", odImpl, VERSION);
 
         (address dv, address ev, address reg) = _deployInfra();
 
@@ -272,7 +270,7 @@ contract SimInfraArbitrum is DeployInfraBase {
             "ku.edu key not seeded"
         );
 
-        hub.adminCallCrossChain{value: HYPERLANE_FEE}(ORG_DEPLOYER, _setInfraCalldata(dv, ev, reg));
+        ReviewedRelease.admin(hub, ORG_DEPLOYER, _setInfraCalldata(dv, ev, reg));
         vm.stopPrank();
 
         require(_readAddr(ORG_DEPLOYER, _domainVerifierSlot()) == dv, "domain verifier not wired");

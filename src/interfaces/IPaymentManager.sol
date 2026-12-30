@@ -63,6 +63,9 @@ interface IPaymentManager {
      */
     event DistributionFinalized(uint256 indexed distributionId, uint256 unclaimedAmount);
 
+    /// @notice A legacy distribution now reserves only its outstanding claims.
+    event DistributionCommitmentReconciled(uint256 indexed distributionId, uint256 amountReleased);
+
     /**
      * @notice Emitted when the owner withdraws funds
      * @param to The recipient address
@@ -218,6 +221,10 @@ interface IPaymentManager {
      */
     function claimMultiple(uint256[] calldata distributionIds, uint256[] calldata amounts, bytes32[][] calldata proofs)
         external;
+
+    /// @notice Release the already-paid portion of a legacy distribution's commitment once.
+    /// @dev Permissionless. Claims and finalization also perform this migration automatically.
+    function reconcileDistributionCommitment(uint256 distributionId) external;
 
     /**
      * @notice Finalizes a distribution and returns unclaimed funds

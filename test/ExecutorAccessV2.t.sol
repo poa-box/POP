@@ -73,6 +73,17 @@ contract ExecutorAccessV2Test is Test {
         assertEq(exec.membershipAuthority(), authorityA);
     }
 
+    function testMintRequiresAffirmativeAuthorityResult() public {
+        exec.setMembershipAuthority(authorityA);
+        exec.setHatMinterAuthorization(stranger, true);
+        uint256[] memory ids = new uint256[](1);
+        ids[0] = 1;
+        vm.mockCall(authorityA, abi.encodeWithSignature("mintHat(uint256,address)", 1, stranger), abi.encode(false));
+        vm.prank(stranger);
+        vm.expectRevert(abi.encodeWithSelector(Executor.UnexpectedReturn.selector, uint256(0)));
+        exec.mintHatsForUser(stranger, ids);
+    }
+
     function testUnmigratedLegacyHatsCannotMint() public {
         exec.setHatMinterAuthorization(stranger, true);
         // Model an upgraded V1 proxy: allowedCaller occupies the namespace base,
@@ -137,9 +148,10 @@ contract ExecutorAccessV2Test is Test {
     }
 
     function testNonAllowlistedSelfTargetStillReverts() public {
-        // pause() is NOT in the self-target allowlist → TargetSelf even for governance.
+        // renounceOwnership() is outside the self-target allowlist → TargetSelf even for governance.
         IExecutor.Call[] memory batch = new IExecutor.Call[](1);
-        batch[0] = IExecutor.Call({target: address(exec), value: 0, data: abi.encodeCall(Executor.pause, ())});
+        batch[0] =
+            IExecutor.Call({target: address(exec), value: 0, data: abi.encodeWithSignature("renounceOwnership()")});
         vm.prank(governance);
         vm.expectRevert(Executor.TargetSelf.selector);
         exec.execute(1, batch);

@@ -1,5 +1,7 @@
 # Access v2 Migration Runbook (Wave D)
 
+For a new binding-policy upgrade of a native governor or a remaining Hats governor, use the compatibility rehearsal and the per-organization cutover procedure. [Voting cutover guide](../upgrades/VOTING-CUTOVER.md)
+
 **Historical migration procedure; superseded for the live fleet.** Kansas Blockchain/KUBI,
 Decentral Park, Poa and Test6 completed cutover, and the authority-only Wave G deployment
 was verified on both chains on 2026-09-17. Do not repeat these migration broadcasts or
@@ -105,9 +107,12 @@ command below (examples show Gnosis).
    `cutover.1.json`; the already-executed seed files are dead artifacts. For KUBI-sized orgs,
    freeze legacy joins (QuickJoin allowlist off) between final generation and cutover execution.
 
-3. **Proposals** (the org, via frontend): each JSON is one 1-option executable HybridVoting
-   proposal, created IN ORDER (seed.1 … seed.N, then cutover.1), each finalized with an EXPLICIT
-   gas limit — `announceWinner`'s try/catch defeats `eth_estimateGas` (CLAUDE.md gotcha):
+3. **Proposals.** Create a HybridVoting ballot for each JSON in order (seed.1 … seed.N, then cutover.1).
+   Option 0 runs the reviewed calls. The final option rejects the change and runs no calls. The migration helpers
+   use the organization's configured minimum if it exceeds their preferred duration, and validate an explicit
+   duration. They read each mined proposal's execution window before finalizing. The v14 governor permits
+   execution immediately after the vote closes. A v15 governor can set its own review delay and expiry.
+   Finalize with an explicit gas limit because `announceWinner`'s try/catch affects `eth_estimateGas`.
    ```sh
    cast send <HV> 'announceWinner(uint256)' <id> --gas-limit <figure below>
    ```

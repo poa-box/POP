@@ -157,6 +157,8 @@ library MembershipAuthorityLogic {
         uint64 activatesAt;
         bool ban;
         bool exists;
+        uint256 managerScope; // zero for actions scheduled before scope pinning
+        uint256 originalManager;
     }
 
     struct MembershipRec {
@@ -211,6 +213,8 @@ library MembershipAuthorityLogic {
         mapping(uint256 => ManagerCfg) managerConfig;
         mapping(uint256 => PendingRec) pending;
         mapping(uint256 => mapping(address => uint256)) pendingOf;
+        uint256 electorateVersion; // revisions to the global DD_VOTE permission
+        mapping(uint256 => uint256) subjectRevision;
     }
 
     bytes32 internal constant STORAGE_SLOT = keccak256("poa.membershipauthority.storage");
@@ -312,6 +316,7 @@ library MembershipAuthorityLogic {
         uint256[] storage groups = l.roleGroups[roleId];
         if (groups.length >= GROUPS_PER_ROLE_LIMIT) revert GroupsPerRoleLimit();
 
+        ++l.subjectRevision[groupId];
         members.push(roleId);
         l.roleIdxInGroup[groupId][roleId] = members.length;
         groups.push(groupId);
@@ -326,6 +331,7 @@ library MembershipAuthorityLogic {
         _onlyExecutor(l);
         uint256 idx1 = l.roleIdxInGroup[groupId][roleId];
         if (idx1 == 0) revert UnknownSubject();
+        ++l.subjectRevision[groupId];
         _swapPop(l.groupRoles[groupId], l.roleIdxInGroup[groupId], roleId, idx1);
         uint256 gidx1 = l.groupIdxOfRole[roleId][groupId];
         _swapPop(l.roleGroups[roleId], l.groupIdxOfRole[roleId], groupId, gidx1);
@@ -369,6 +375,7 @@ library MembershipAuthorityLogic {
         SubjectRec storage s = l.subjects[subjectId];
         if (!s.exists) revert UnknownSubject();
         if (s.defaultAllow && !allow && s.memberCount > 0 && !force) revert ForceRequired();
+        if (s.defaultAllow != allow) ++l.subjectRevision[subjectId];
         s.defaultAllow = allow;
         emit SubjectDefaultSet(subjectId, allow);
         if (allow) {
@@ -394,7 +401,7 @@ library MembershipAuthorityLogic {
     function clearRule(uint256 subject, address user) external {
         Layout storage l = layout();
         _onlyExecutor(l);
-        delete l.ruleOf[subject][user];
+        _clearGovernanceRule(l, subject, user);
         emit RuleCleared(subject, user);
         _voidPending(l, subject, user);
         _reconcileAfterRuleWrite(l, subject, user, false, address(0), false);
@@ -435,7 +442,7 @@ library MembershipAuthorityLogic {
         _onlyExecutor(l);
         RuleRec storage r = l.ruleOf[subject][user];
         if (r.kind == AccessV2Types.RuleKind.Grant) {
-            delete l.ruleOf[subject][user];
+            _clearGovernanceRule(l, subject, user);
             // Every durable rule deletion emits RuleCleared: a silent delete would leave the
             // subgraph's fold mirror showing withdrawn offers as claimable forever.
             emit RuleCleared(subject, user);
@@ -482,6 +489,7 @@ library MembershipAuthorityLogic {
         // Emit ONLY on the successful path — the revert path above restores the rule, so the
         // deletion is durable exactly here (subgraph event law: no silent rule deletions).
         if (cleared) emit RuleCleared(subject, user);
+        if (!delegated) ++l.subjectRevision[subject];
         _flipOff(l, subject, user);
         emit RoleRemoved(subject, user, false, actor, delegated);
     }
@@ -493,7 +501,7 @@ library MembershipAuthorityLogic {
         // Emit ONLY when a Ban was actually deleted — an unconditional emit would make the subgraph
         // mirror clear a LIVE Grant that unremove never touches on-chain.
         if (r.kind == AccessV2Types.RuleKind.Ban) {
-            delete l.ruleOf[subject][user];
+            _clearGovernanceRule(l, subject, user);
             emit RuleCleared(subject, user);
         }
         _voidPending(l, subject, user);
@@ -517,7 +525,7 @@ library MembershipAuthorityLogic {
         Layout storage l = layout();
         _gateNonExecutor(l);
         _requireRole(l, subject);
-        _requireManager(l, subject, msg.sender, CAP_GRANT);
+        uint256 scope = _requireManager(l, subject, msg.sender, CAP_GRANT);
         RuleRec storage r = l.ruleOf[subject][user];
         // A delegate may never overwrite a STICKY (non-delegable) governance rule — grant OR ban
         // (§4 cross-delegate rule: sticky governance rules are untouchable by all delegates).
@@ -528,7 +536,7 @@ library MembershipAuthorityLogic {
         if (r.kind != AccessV2Types.RuleKind.None && r.author == AccessV2Types.RuleAuthor.Governance && !r.delegable) {
             revert GrantBlockedByGovernanceBan();
         }
-        pendingId = _createPending(l, AccessV2Types.PendingKind.Grant, subject, user, false);
+        pendingId = _createPending(l, AccessV2Types.PendingKind.Grant, subject, user, false, scope);
     }
 
     function delegatedOffer(uint256 subject, address user) external nonReentrant(layout()) returns (uint256 pendingId) {
@@ -536,7 +544,8 @@ library MembershipAuthorityLogic {
         _gateNonExecutor(l);
         _requireRole(l, subject);
         if (user == address(0)) revert ZeroAddress();
-        uint256 managerSubject = _requireManager(l, subject, msg.sender, CAP_GRANT);
+        uint256 scope = _requireManager(l, subject, msg.sender, CAP_GRANT);
+        uint256 managerSubject = l.managerConfig[scope].managerSubject;
         RuleRec storage r = l.ruleOf[subject][user];
         // Same sticky-supremacy guard as delegatedGrant (broader vector: delegatedOffer writes the
         // rule immediately with no membership check, so it could launder a sticky governance grant
@@ -545,10 +554,11 @@ library MembershipAuthorityLogic {
         if (r.kind != AccessV2Types.RuleKind.None && r.author == AccessV2Types.RuleAuthor.Governance && !r.delegable) {
             revert GrantBlockedByGovernanceBan();
         }
+        if (l.membership[subject][user].accepted) revert AlreadyMember();
         _writeRuleEmit(
             l, subject, user, AccessV2Types.RuleKind.Grant, AccessV2Types.RuleAuthor.Delegated, true, managerSubject
         );
-        pendingId = _createPending(l, AccessV2Types.PendingKind.Offer, subject, user, false);
+        pendingId = _createPending(l, AccessV2Types.PendingKind.Offer, subject, user, false, scope);
         emit RoleOffered(subject, user, msg.sender, true);
     }
 
@@ -560,12 +570,12 @@ library MembershipAuthorityLogic {
         Layout storage l = layout();
         _gateNonExecutor(l);
         _requireRole(l, subject);
-        _requireManager(l, subject, msg.sender, CAP_REMOVE);
+        uint256 scope = _requireManager(l, subject, msg.sender, CAP_REMOVE);
         RuleRec storage r = l.ruleOf[subject][user];
         if (r.kind == AccessV2Types.RuleKind.Grant && r.author == AccessV2Types.RuleAuthor.Governance && !r.delegable) {
             revert RemoveBlockedByStickyGovernance();
         }
-        pendingId = _createPending(l, AccessV2Types.PendingKind.Remove, subject, user, ban);
+        pendingId = _createPending(l, AccessV2Types.PendingKind.Remove, subject, user, ban, scope);
     }
 
     function delegatedUnremove(uint256 subject, address user) external nonReentrant(layout()) {
@@ -594,7 +604,7 @@ library MembershipAuthorityLogic {
         address actor = p.actor;
         AccessV2Types.PendingKind action = p.action;
         uint256 managerSubject =
-            _requireManager(l, subject, actor, action == AccessV2Types.PendingKind.Grant ? CAP_GRANT : CAP_REMOVE);
+            _pendingManager(l, p, action == AccessV2Types.PendingKind.Grant ? CAP_GRANT : CAP_REMOVE);
 
         _deletePending(l, pendingId);
         emit PendingActionFinalized(pendingId);
@@ -685,6 +695,10 @@ library MembershipAuthorityLogic {
         // subject bootstrap-deadlocks (nobody is a member to cast the first vouch), and that is
         // recoverable via a governance grant/seed exactly like legacy. So it is a NON-REVERTING lint
         // (ruling 4 lint discipline), not a WiringIncompatible revert.
+        VouchCfg storage prior = l.vouchConfigs[subject];
+        if (prior.quorum != quorum || (quorum != 0 && prior.voucherSubject != voucherSubject)) {
+            ++l.subjectRevision[subject];
+        }
         l.vouchConfigs[subject] = VouchCfg({quorum: quorum, voucherSubject: voucherSubject});
         emit VouchConfigured(subject, quorum, voucherSubject);
         if (quorum != 0) {
@@ -698,6 +712,7 @@ library MembershipAuthorityLogic {
         Layout storage l = layout();
         _onlyExecutor(l);
         if (!l.subjects[subject].exists) revert UnknownSubject();
+        if (l.vouchConfigs[subject].quorum != 0) ++l.subjectRevision[subject];
         uint64 e = ++l.vouchEpoch[subject];
         emit VouchEpochReset(subject, e);
     }
@@ -715,6 +730,7 @@ library MembershipAuthorityLogic {
         unchecked {
             l.userVouchGen[subject][user] += 1;
         }
+        if (l.membership[subject][user].accepted && _vouchMet(l, subject, user)) ++l.subjectRevision[subject];
         l.currentVouchCount[subject][user] = 0;
         l.wearerVouchEpoch[subject][user] = SENTINEL;
         emit UserVouchesCleared(subject, user);
@@ -735,10 +751,19 @@ library MembershipAuthorityLogic {
         _setPerm(l, subject, permKey, ctx, word);
     }
 
+    function _positive(uint256 word) internal pure returns (bool) {
+        return word & AccessV2PermKeys.EXISTS_BIT != 0 && word & AccessV2PermKeys.VALUE_MASK != 0;
+    }
+
     function _setPerm(Layout storage l, uint256 subject, bytes32 permKey, bytes32 ctx, uint256 word) internal {
         SubjectRec storage s = l.subjects[subject];
         if (!s.exists) revert UnknownSubject();
-        bool existed = l.perm[subject][permKey][ctx] & AccessV2PermKeys.EXISTS_BIT != 0;
+        if (word & AccessV2PermKeys.EXISTS_BIT == 0) revert WiringIncompatible();
+        if (
+            permKey == AccessV2PermKeys.DD_VOTE && ctx == 0
+                && _positive(l.perm[subject][permKey][ctx]) != _positive(word)
+        ) ++l.electorateVersion;
+        bool existed = l.subjectKeyIndex[permKey][ctx][subject] != 0;
         l.perm[subject][permKey][ctx] = word;
         if (!existed) {
             uint256[] storage arr = l.subjectsWithKeyList[permKey][ctx];
@@ -757,18 +782,17 @@ library MembershipAuthorityLogic {
     function clearPerm(uint256 subject, bytes32 permKey, bytes32 ctx) external {
         Layout storage l = layout();
         _onlyExecutor(l);
-        if (l.perm[subject][permKey][ctx] & AccessV2PermKeys.EXISTS_BIT == 0) {
-            emit PermCleared(subject, permKey, ctx);
-            return;
+        // Historical malformed writes could index a subject more than once. Remove every occurrence.
+        uint256[] storage rows = l.subjectsWithKeyList[permKey][ctx];
+        for (uint256 i = rows.length; i > 0; --i) {
+            if (rows[i - 1] != subject) continue;
+            _swapPop(rows, l.subjectKeyIndex[permKey][ctx], subject, i);
+            if (l.subjects[subject].permCount != 0) --l.subjects[subject].permCount;
+        }
+        if (permKey == AccessV2PermKeys.DD_VOTE && ctx == 0 && _positive(l.perm[subject][permKey][ctx])) {
+            ++l.electorateVersion;
         }
         delete l.perm[subject][permKey][ctx];
-        uint256 idx1 = l.subjectKeyIndex[permKey][ctx][subject];
-        _swapPop(l.subjectsWithKeyList[permKey][ctx], l.subjectKeyIndex[permKey][ctx], subject, idx1);
-        if (l.subjects[subject].permCount != 0) {
-            unchecked {
-                --l.subjects[subject].permCount;
-            }
-        }
         emit PermCleared(subject, permKey, ctx);
     }
 
@@ -783,15 +807,25 @@ library MembershipAuthorityLogic {
         bool delegable,
         uint256 managerSubject
     ) internal {
+        bool accepted = l.membership[subject][user].accepted;
+        bool wasEligible = accepted && _eligibleRole(l, subject, user);
         if (kind == AccessV2Types.RuleKind.None) {
             delete l.ruleOf[subject][user];
-            return;
+        } else {
+            RuleRec storage r = l.ruleOf[subject][user];
+            r.kind = kind;
+            r.author = author;
+            r.delegable = delegable;
+            r.managerSubject = managerSubject;
         }
-        RuleRec storage r = l.ruleOf[subject][user];
-        r.kind = kind;
-        r.author = author;
-        r.delegable = delegable;
-        r.managerSubject = managerSubject;
+        if (accepted && wasEligible != _eligibleRole(l, subject, user)) {
+            if (!wasEligible) l.membership[subject][user].acceptedAt = uint64(block.timestamp);
+            if (author == AccessV2Types.RuleAuthor.Governance) ++l.subjectRevision[subject];
+        }
+    }
+
+    function _clearGovernanceRule(Layout storage l, uint256 subject, address user) private {
+        _writeRule(l, subject, user, AccessV2Types.RuleKind.None, AccessV2Types.RuleAuthor.Governance, false, 0);
     }
 
     /// @dev Write the rule slot AND emit RuleSet — the two always travel together (size dedup).
@@ -834,13 +868,17 @@ library MembershipAuthorityLogic {
         if (l.subjects[subject].defaultAllow) srcs |= SRC_DEFAULT_ALLOW;
     }
 
-    function _createPending(Layout storage l, AccessV2Types.PendingKind action, uint256 subject, address user, bool ban)
-        internal
-        returns (uint256 pid)
-    {
+    function _createPending(
+        Layout storage l,
+        AccessV2Types.PendingKind action,
+        uint256 subject,
+        address user,
+        bool ban,
+        uint256 scope
+    ) internal returns (uint256 pid) {
         if (l.pendingOf[subject][user] != 0) revert PendingActionExists();
         pid = ++l.pendingSeq;
-        uint64 activatesAt = uint64(block.timestamp) + l.managerConfig[subject].delaySecs;
+        uint64 activatesAt = uint64(block.timestamp) + l.managerConfig[scope].delaySecs;
         l.pending[pid] = PendingRec({
             action: action,
             subject: subject,
@@ -848,7 +886,9 @@ library MembershipAuthorityLogic {
             actor: msg.sender,
             activatesAt: activatesAt,
             ban: ban,
-            exists: true
+            exists: true,
+            managerScope: scope,
+            originalManager: l.managerConfig[scope].managerSubject
         });
         l.pendingOf[subject][user] = pid;
         emit PendingActionCreated(pid, subject, user, uint8(action), msg.sender, activatesAt);
@@ -869,14 +909,35 @@ library MembershipAuthorityLogic {
         }
     }
 
+    function _managerForPending(Layout storage l, PendingRec storage p, uint8 cap) internal view returns (uint256) {
+        // Historical records did not record the authorizing group or its delay. Requeue them.
+        uint256 scope = p.managerScope;
+        ManagerCfg storage cfg = l.managerConfig[scope];
+        if (
+            scope == 0 || (scope != p.subject && l.roleIdxInGroup[scope][p.subject] == 0)
+                || cfg.managerSubject != p.originalManager || cfg.caps & cap == 0
+                || !_isMember(l, cfg.managerSubject, p.actor)
+        ) return 0;
+        return cfg.managerSubject;
+    }
+
+    function _pendingManager(Layout storage l, PendingRec storage p, uint8 cap)
+        internal
+        view
+        returns (uint256 manager)
+    {
+        manager = _managerForPending(l, p, cap);
+        if (manager == 0) revert NotAuthorizedManager();
+    }
+
     function _requireManager(Layout storage l, uint256 subject, address actor, uint8 cap)
         internal
         view
-        returns (uint256 managerSubject)
+        returns (uint256 scope)
     {
         ManagerCfg storage mc = l.managerConfig[subject];
         if (mc.managerSubject != 0 && (mc.caps & cap) != 0 && _isMember(l, mc.managerSubject, actor)) {
-            return mc.managerSubject;
+            return subject;
         }
         uint256 viaGroup = _isContainingManager(l, subject, actor, cap);
         if (viaGroup != 0) return viaGroup;
@@ -893,7 +954,7 @@ library MembershipAuthorityLogic {
             ManagerCfg storage gc = l.managerConfig[groups[i]];
             if (gc.managerSubject != 0 && (cap == 0 || (gc.caps & cap) != 0) && _isMember(l, gc.managerSubject, actor))
             {
-                return gc.managerSubject;
+                return groups[i];
             }
             unchecked {
                 ++i;
@@ -1066,13 +1127,18 @@ library MembershipAuthorityLogic {
             for (uint256 i; i < gl;) {
                 uint256 sid = gArr[i];
                 if (l.subjectKeyIndex[permKey][ctx][sid] == 0 && _isMember(l, sid, user)) {
-                    acc = _fold(acc, l.perm[sid][permKey][bytes32(0)] & AccessV2PermKeys.VALUE_MASK, tag);
+                    acc = _fold(acc, _globalValue(l, sid, permKey), tag);
                 }
                 unchecked {
                     ++i;
                 }
             }
         }
+    }
+
+    function _globalValue(Layout storage l, uint256 subject, bytes32 permKey) private view returns (uint256) {
+        uint256 word = l.perm[subject][permKey][bytes32(0)];
+        return word & AccessV2PermKeys.EXISTS_BIT == 0 ? 0 : word & AccessV2PermKeys.VALUE_MASK;
     }
 
     function _resolveCtx(Layout storage l, uint256 subject, bytes32 permKey, bytes32 ctx, uint8 tag)
@@ -1083,12 +1149,12 @@ library MembershipAuthorityLogic {
         uint256 proj = l.perm[subject][permKey][ctx];
         if (proj & AccessV2PermKeys.EXISTS_BIT != 0) {
             if (proj & AccessV2PermKeys.INHERIT_GLOBAL_BIT != 0) {
-                uint256 glob = l.perm[subject][permKey][bytes32(0)] & AccessV2PermKeys.VALUE_MASK;
+                uint256 glob = _globalValue(l, subject, permKey);
                 return _fold(glob, proj & AccessV2PermKeys.VALUE_MASK, tag);
             }
             return proj & AccessV2PermKeys.VALUE_MASK;
         }
-        return l.perm[subject][permKey][bytes32(0)] & AccessV2PermKeys.VALUE_MASK;
+        return _globalValue(l, subject, permKey);
     }
 
     function _fold(uint256 acc, uint256 v, uint8 tag) internal pure returns (uint256) {
@@ -1107,6 +1173,34 @@ library MembershipAuthorityLogic {
             }
             unchecked {
                 ++i;
+            }
+        }
+    }
+
+    function permittedSince(address user, bytes32 permKey, bytes32 ctx) external view returns (uint64 earliest) {
+        Layout storage l = layout();
+        earliest = SENTINEL;
+        uint256[] storage ctxArr = l.subjectsWithKeyList[permKey][ctx];
+        for (uint256 i; i < ctxArr.length;) {
+            uint64 t = _activeMemberSince(l, ctxArr[i], user);
+            if (t < earliest && _resolveCtx(l, ctxArr[i], permKey, ctx, AccessV2PermKeys.foldTag(permKey)) != 0) {
+                earliest = t;
+            }
+            unchecked {
+                ++i;
+            }
+        }
+        if (ctx != bytes32(0)) {
+            uint256[] storage gArr = l.subjectsWithKeyList[permKey][bytes32(0)];
+            for (uint256 i; i < gArr.length;) {
+                uint256 sid = gArr[i];
+                if (l.subjectKeyIndex[permKey][ctx][sid] == 0 && _globalValue(l, sid, permKey) != 0) {
+                    uint64 t = _activeMemberSince(l, sid, user);
+                    if (t < earliest) earliest = t;
+                }
+                unchecked {
+                    ++i;
+                }
             }
         }
     }

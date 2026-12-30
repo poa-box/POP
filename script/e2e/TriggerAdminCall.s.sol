@@ -4,6 +4,7 @@ pragma solidity ^0.8.20;
 import "forge-std/Script.sol";
 import "forge-std/console.sol";
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
+import {ReviewedRelease} from "../helpers/ReviewedRelease.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 
 /// @dev Minimal contract deployed at the same address on every chain via DD.
@@ -77,12 +78,8 @@ contract TriggerAdminCall is Script {
 
         bytes memory data = abi.encodeWithSignature("setValue(uint256)", 42);
 
-        // Send ETH to cover Hyperlane protocol fees (0.001 ETH per satellite, generous buffer)
-        uint256 fee = 0.001 ether;
-        console.log("Sending fee:", fee);
-
         vm.startBroadcast(deployerKey);
-        PoaManagerHub(payable(hubAddr)).adminCallCrossChain{value: fee}(target, data);
+        ReviewedRelease.admin(PoaManagerHub(payable(hubAddr)), target, data);
         vm.stopBroadcast();
 
         console.log("Admin call dispatched. Hyperlane will relay to satellites.");

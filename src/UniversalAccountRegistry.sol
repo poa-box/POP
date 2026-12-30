@@ -5,6 +5,7 @@ pragma solidity ^0.8.20;
 import "@openzeppelin-contracts-upgradeable/contracts/proxy/utils/Initializable.sol";
 import "@openzeppelin-contracts-upgradeable/contracts/access/OwnableUpgradeable.sol";
 import {ECDSA} from "@openzeppelin/contracts/utils/cryptography/ECDSA.sol";
+import {IPasskeyAccount} from "./interfaces/IPasskeyAccount.sol";
 import {WebAuthnLib} from "./libs/WebAuthnLib.sol";
 
 /*───────────────────────── Interface stubs ───────────────────────*/
@@ -156,12 +157,34 @@ contract UniversalAccountRegistry is Initializable, OwnableUpgradeable {
     ) external {
         if (block.timestamp > deadline) revert SignatureExpired();
 
+        address user = _enrollmentAccount(credentialId, pubKeyX, pubKeyY, salt);
+        _registerByPasskey(user, pubKeyX, pubKeyY, username, deadline, nonce, auth);
+    }
+
+    /// @notice Register a deployed passkey account using one of its current active credentials.
+    function registerAccountByActivePasskeySig(
+        address user,
+        bytes32 credentialId,
+        string calldata username,
+        uint256 deadline,
+        uint256 nonce,
+        WebAuthnLib.WebAuthnAuth calldata auth
+    ) external {
+        if (block.timestamp > deadline) revert SignatureExpired();
+        IPasskeyAccount.PasskeyCredential memory credential = _activeCredential(user, credentialId);
+        _registerByPasskey(user, credential.publicKeyX, credential.publicKeyY, username, deadline, nonce, auth);
+    }
+
+    function _registerByPasskey(
+        address user,
+        bytes32 pubKeyX,
+        bytes32 pubKeyY,
+        string calldata username,
+        uint256 deadline,
+        uint256 nonce,
+        WebAuthnLib.WebAuthnAuth calldata auth
+    ) private {
         Layout storage l = _layout();
-        if (l.passkeyFactory == address(0)) revert PasskeyFactoryNotSet();
-
-        // Derive the account address from the trusted stored factory
-        address user = IPasskeyFactory(l.passkeyFactory).getAddress(credentialId, pubKeyX, pubKeyY, salt);
-
         if (nonce != l.nonces[user]) revert InvalidNonce();
 
         // Build the EIP-712 digest as the challenge for the WebAuthn signature.
@@ -267,7 +290,7 @@ contract UniversalAccountRegistry is Initializable, OwnableUpgradeable {
         emit ProfileMetadataUpdated(user, metadataHash);
     }
 
-    /// @notice Set profile metadata via WebAuthn passkey signature (gas-sponsored).
+    /// @notice Set profile metadata with the enrollment credential if it is still authorized.
     function setProfileMetadataByPasskeySig(
         bytes32 credentialId,
         bytes32 pubKeyX,
@@ -279,10 +302,62 @@ contract UniversalAccountRegistry is Initializable, OwnableUpgradeable {
         WebAuthnLib.WebAuthnAuth calldata auth
     ) external {
         if (block.timestamp > deadline) revert SignatureExpired();
+        address user = _enrollmentAccount(credentialId, pubKeyX, pubKeyY, salt);
+        _setProfileMetadataByPasskey(user, pubKeyX, pubKeyY, metadataHash, deadline, nonce, auth);
+    }
+
+    /// @notice Set profile metadata with any current active credential of a deployed passkey account.
+    function setProfileMetadataByActivePasskeySig(
+        address user,
+        bytes32 credentialId,
+        bytes32 metadataHash,
+        uint256 deadline,
+        uint256 nonce,
+        WebAuthnLib.WebAuthnAuth calldata auth
+    ) external {
+        if (block.timestamp > deadline) revert SignatureExpired();
+        IPasskeyAccount.PasskeyCredential memory credential = _activeCredential(user, credentialId);
+        _setProfileMetadataByPasskey(
+            user, credential.publicKeyX, credential.publicKeyY, metadataHash, deadline, nonce, auth
+        );
+    }
+
+    function _enrollmentAccount(bytes32 credentialId, bytes32 pubKeyX, bytes32 pubKeyY, uint256 salt)
+        private
+        view
+        returns (address user)
+    {
         Layout storage l = _layout();
         if (l.passkeyFactory == address(0)) revert PasskeyFactoryNotSet();
 
-        address user = IPasskeyFactory(l.passkeyFactory).getAddress(credentialId, pubKeyX, pubKeyY, salt);
+        user = IPasskeyFactory(l.passkeyFactory).getAddress(credentialId, pubKeyX, pubKeyY, salt);
+        // Before deployment the enrollment data determines the account and its initial credential.
+        if (user.code.length != 0) {
+            IPasskeyAccount.PasskeyCredential memory credential = _activeCredential(user, credentialId);
+            if (credential.publicKeyX != pubKeyX || credential.publicKeyY != pubKeyY) revert InvalidSigner();
+        }
+    }
+
+    function _activeCredential(address user, bytes32 credentialId)
+        private
+        view
+        returns (IPasskeyAccount.PasskeyCredential memory credential)
+    {
+        if (user.code.length == 0) revert InvalidSigner();
+        credential = IPasskeyAccount(user).getCredential(credentialId);
+        if (!credential.active) revert InvalidSigner();
+    }
+
+    function _setProfileMetadataByPasskey(
+        address user,
+        bytes32 pubKeyX,
+        bytes32 pubKeyY,
+        bytes32 metadataHash,
+        uint256 deadline,
+        uint256 nonce,
+        WebAuthnLib.WebAuthnAuth calldata auth
+    ) private {
+        Layout storage l = _layout();
         if (nonce != l.nonces[user]) revert InvalidNonce();
         if (bytes(l.addressToUsername[user]).length == 0) revert AccountUnknown();
 

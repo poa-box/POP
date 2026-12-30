@@ -14,6 +14,8 @@ interface IPaymaster {
         external
         returns (bytes memory context, uint256 validationData);
 
+    /// @dev In v0.7, EntryPoint skips the callback for postOpReverted. The supplied gas
+    /// cost excludes the callback and the final unused execution gas penalty.
     function postOp(PostOpMode mode, bytes calldata context, uint256 actualGasCost, uint256 actualUserOpFeePerGas)
         external;
 }

@@ -66,7 +66,8 @@ library AccessV2Types {
         NotYetActive, // 8 — canClaim before pending.activatesAt
         NoRuleToClaim, // 9 — canClaim with no explicit-ALLOW / offer present
         RenouncedClaimable, // 10 — canClaim on a sticky-grant seat held in reserve after renounce
-        Paused // 11
+        Paused, // 11
+        ManagerRevoked // 12 – the pending offer lost its original authorizing manager
     }
 
     /// @notice Config-time LINT codes (§2 lint set — orchestrator ruling 4). Lints are

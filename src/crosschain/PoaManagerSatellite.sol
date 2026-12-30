@@ -2,7 +2,8 @@
 pragma solidity ^0.8.20;
 
 import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
-import {IMessageRecipient} from "./interfaces/IHyperlane.sol";
+import {RemoteCommand} from "./RemoteCommand.sol";
+import {IMailbox, IMessageRecipient} from "./interfaces/IHyperlane.sol";
 import {PoaManager} from "../PoaManager.sol";
 
 /// @title PoaManagerSatellite
@@ -23,6 +24,15 @@ contract PoaManagerSatellite is Ownable2Step, IMessageRecipient {
 
     /*──────────── Storage ─────────────*/
     bool public paused;
+    mapping(bytes32 => uint64) public appliedSequence;
+    error InvalidDestination();
+    error ExpiredCommand();
+    error StaleCommand();
+    error RuntimeHashMismatch(address target);
+    error UnexpectedPredecessor();
+    error UnexpectedResult();
+    event ExpiredCommandSkipped(bytes32 indexed digest, bytes32 indexed stream, uint64 sequence);
+    event CommandApplied(bytes32 indexed digest, bytes32 indexed stream, uint64 sequence);
 
     /*──────────── Errors ──────────────*/
     error UnauthorizedMailbox();
@@ -60,30 +70,47 @@ contract PoaManagerSatellite is Ownable2Step, IMessageRecipient {
         if (_sender != hubAddress) revert UnauthorizedSender();
         if (paused) revert IsPaused();
 
-        uint8 msgType = abi.decode(_body[:32], (uint8));
-
-        if (msgType == MSG_UPGRADE_BEACON) {
-            (, string memory typeName, address newImpl, string memory version) =
-                abi.decode(_body, (uint8, string, address, string));
-
-            poaManager.upgradeBeacon(typeName, newImpl, version);
-
-            emit UpgradeReceived(keccak256(bytes(typeName)), newImpl, version, _origin);
-        } else if (msgType == MSG_ADD_CONTRACT_TYPE) {
-            (, string memory typeName, address impl) = abi.decode(_body, (uint8, string, address));
-
-            poaManager.addContractType(typeName, impl);
-
-            emit ContractTypeReceived(keccak256(bytes(typeName)), typeName, impl, _origin);
-        } else if (msgType == MSG_ADMIN_CALL) {
-            (, address target, bytes memory data) = abi.decode(_body, (uint8, address, bytes));
-
-            poaManager.adminCall(target, data);
-
-            emit AdminCallReceived(target, data, _origin);
+        uint8 format = abi.decode(_body[:32], (uint8));
+        if (format != RemoteCommand.VERSION && format != RemoteCommand.SKIP_EXPIRED) revert UnknownMessageType();
+        (, RemoteCommand.Envelope memory env) = abi.decode(_body, (uint8, RemoteCommand.Envelope));
+        if (env.recipient != address(this) || env.destination != IMailbox(mailbox).localDomain()) {
+            revert InvalidDestination();
+        }
+        RemoteCommand.Action memory action = env.action;
+        bytes32 key = RemoteCommand.stream(action);
+        if (env.sequence != appliedSequence[key] + 1) revert StaleCommand();
+        appliedSequence[key] = env.sequence;
+        if (format == RemoteCommand.SKIP_EXPIRED) {
+            if (block.timestamp <= env.validUntil) revert ExpiredCommand();
+            emit ExpiredCommandSkipped(keccak256(abi.encode(RemoteCommand.VERSION, env)), key, env.sequence);
+            return;
+        }
+        if (block.timestamp > env.validUntil) revert ExpiredCommand();
+        RemoteCommand.checkCode(action.target, action.runtimeHash);
+        for (uint256 i; i < action.dependencies.length; ++i) {
+            RemoteCommand.checkCode(action.dependencies[i].target, action.dependencies[i].runtimeHash);
+        }
+        RemoteCommand.checkState(action.beforeChecks);
+        bytes32 typeId = keccak256(bytes(action.typeName));
+        if (action.kind == MSG_UPGRADE_BEACON) {
+            if (poaManager.getCurrentImplementationById(typeId) != action.previousImplementation) {
+                revert UnexpectedPredecessor();
+            }
+            poaManager.upgradeBeacon(action.typeName, action.target, action.version);
+            emit UpgradeReceived(typeId, action.target, action.version, _origin);
+        } else if (action.kind == MSG_ADD_CONTRACT_TYPE) {
+            poaManager.addContractType(action.typeName, action.target);
+            emit ContractTypeReceived(typeId, action.typeName, action.target, _origin);
+        } else if (action.kind == MSG_ADMIN_CALL) {
+            if (action.beforeChecks.length == 0 || action.afterChecks.length == 0) revert UnexpectedResult();
+            bytes memory result = poaManager.adminCall(action.target, action.data);
+            RemoteCommand.checkReturn(result, action.returnHash);
+            emit AdminCallReceived(action.target, action.data, _origin);
         } else {
             revert UnknownMessageType();
         }
+        RemoteCommand.checkState(action.afterChecks);
+        emit CommandApplied(keccak256(_body), key, env.sequence);
     }
 
     /*══════════════════ Ownership Safety ══════════════════*/

@@ -30,6 +30,17 @@ library MembershipAuthoritySeed {
     event EmailVerifiedSet(uint256 indexed subjectId, address indexed user, bool verified);
     event TransferSingle(address indexed operator, address indexed from, address indexed to, uint256 id, uint256 value);
 
+    function consumeOffer(uint256 subject, address user) external {
+        Logic.Layout storage l = Logic.layout();
+        uint256 pid = l.pendingOf[subject][user];
+        Logic.PendingRec storage p = l.pending[pid];
+        if (pid == 0 || p.action != AccessV2Types.PendingKind.Offer) return;
+        if (block.timestamp < p.activatesAt) revert Logic.NotYetActive(p.activatesAt);
+        Logic._pendingManager(l, p, Logic.CAP_GRANT);
+        Logic._deletePending(l, pid);
+        emit Logic.PendingActionFinalized(pid);
+    }
+
     modifier nonReentrant(Logic.Layout storage l) {
         if (l.lock == 2) revert AlreadyMember(); // reuse of the shared lock; only reached under reentry
         l.lock = 2;
@@ -168,6 +179,7 @@ library MembershipAuthoritySeed {
         uint64 acceptedAt = l.paused ? 1 : uint64(block.timestamp);
         for (uint256 i; i < n;) {
             if (!l.membership[subjects[i]][users[i]].accepted) {
+                if (l.paused) ++l.subjectRevision[subjects[i]];
                 Logic._flipOnAt(l, subjects[i], users[i], acceptedAt);
                 emit RoleGranted(subjects[i], users[i], msg.sender, false);
             }
@@ -213,6 +225,7 @@ library MembershipAuthoritySeed {
         Logic.Layout storage l = Logic.layout();
         Logic._onlyExecutor(l);
         if (user == address(0)) revert ZeroAddress();
+        bool wasEligible = Logic._eligibleRole(l, subject, user);
         uint64 epoch = l.vouchEpoch[subject];
         uint64 gen = l.userVouchGen[subject][user];
         uint32 live = l.wearerVouchEpoch[subject][user] == epoch ? l.currentVouchCount[subject][user] : 0;
@@ -235,6 +248,9 @@ library MembershipAuthoritySeed {
         }
         l.currentVouchCount[subject][user] = live;
         l.wearerVouchEpoch[subject][user] = epoch;
+        if (l.membership[subject][user].accepted && wasEligible != Logic._eligibleRole(l, subject, user)) {
+            ++l.subjectRevision[subject];
+        }
         emit VouchSeeded(subject, user, live);
     }
 
@@ -242,6 +258,9 @@ library MembershipAuthoritySeed {
         Logic.Layout storage l = Logic.layout();
         Logic._onlyExecutor(l);
         for (uint256 i; i < users.length;) {
+            if (l.membership[subject][users[i]].accepted && !Logic._eligibleRole(l, subject, users[i])) {
+                ++l.subjectRevision[subject];
+            }
             l.emailVerified[subject][users[i]] = true;
             emit EmailVerifiedSet(subject, users[i], true);
             unchecked {

@@ -4,6 +4,9 @@ pragma solidity ^0.8.20;
 import "forge-std/Script.sol";
 import "forge-std/console.sol";
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
+import {ProtocolTimelock} from "../../src/ProtocolTimelock.sol";
+import {RemoteCommand} from "../../src/crosschain/RemoteCommand.sol";
+import {ReviewedRelease} from "../helpers/ReviewedRelease.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 import {PoaManager} from "../../src/PoaManager.sol";
 
@@ -24,10 +27,10 @@ import {PoaManager} from "../../src/PoaManager.sol";
  *     --rpc-url $RPC_URL --broadcast
  *
  *   # Step 2: Trigger upgrade on home chain
- *   HUB=0x... DETERMINISTIC_DEPLOYER=0x... HYPERLANE_FEE=10000000000000000 \
+ *   HUB=0x... DETERMINISTIC_DEPLOYER=0x... \
  *   forge script script/CrossChainUpgrade.s.sol:TriggerUpgrade \
  *     --sig "run(string,string)" "HybridVoting" "v3" \
- *     --rpc-url $HOME_RPC_URL --broadcast --value $HYPERLANE_FEE
+ *     --rpc-url $HOME_RPC_URL --broadcast
  *
  *   # Step 3: Verify (read-only)
  *   POAMANAGER=0x... \
@@ -68,14 +71,12 @@ contract DeployImplAllChains is Script {
 }
 
 /// @notice Trigger a cross-chain upgrade from the home chain Hub.
-///         Set HYPERLANE_FEE (in wei) to cover Hyperlane protocol fees for all active satellites.
-///         On testnets/local this can be 0; mainnet Hyperlane mailboxes require payment.
+///         The signer funds the destination fees in the reviewed release manifest.
 contract TriggerUpgrade is Script {
     function run(string calldata typeName, string calldata version) public {
         uint256 deployerKey = vm.envUint("PRIVATE_KEY");
         address hubAddr = vm.envAddress("HUB");
         address ddAddr = vm.envAddress("DETERMINISTIC_DEPLOYER");
-        uint256 fee = vm.envOr("HYPERLANE_FEE", uint256(0));
 
         DeterministicDeployer dd = DeterministicDeployer(ddAddr);
         bytes32 salt = dd.computeSalt(typeName, version);
@@ -86,13 +87,12 @@ contract TriggerUpgrade is Script {
         console.log("Version:", version);
         console.log("New impl:", newImpl);
         console.log("Hub:", hubAddr);
-        console.log("Hyperlane fee:", fee);
 
         require(newImpl.code.length > 0, "Implementation not deployed on this chain");
 
         vm.startBroadcast(deployerKey);
 
-        PoaManagerHub(payable(hubAddr)).upgradeBeaconCrossChain{value: fee}(typeName, newImpl, version);
+        ReviewedRelease.upgrade(PoaManagerHub(payable(hubAddr)), typeName, newImpl, version);
 
         vm.stopBroadcast();
 
@@ -113,6 +113,64 @@ contract VerifyUpgrade is Script {
         console.log("Type:", typeName);
         console.log("PoaManager:", pmAddr);
         console.log("Current implementation:", currentImpl);
-        console.log("Has code:", currentImpl.code.length > 0);
+        require(
+            currentImpl == vm.envAddress("EXPECTED_IMPLEMENTATION") && currentImpl.code.length > 0
+                && currentImpl.codehash == vm.envBytes32("EXPECTED_RUNTIME_HASH"),
+            "Release identity mismatch"
+        );
+    }
+}
+
+/// @notice Produce the two calls needed after a ProtocolTimelock owns the Hub. Place the first
+/// call in a governance proposal, then send the second to the timelock with the listed value
+/// after its delay. The salt, manifest and destination fees are committed by the proposal.
+contract PrepareReviewedRelease is Script {
+    function run()
+        public
+        view
+        returns (address controller, bytes memory scheduleCall, bytes memory executeCall, uint256 value)
+    {
+        RemoteCommand.Release memory release = abi.decode(vm.envBytes("REVIEWED_RELEASE"), (RemoteCommand.Release));
+        require(release.chainId == block.chainid && release.hub.code.length > 0, "Wrong release chain");
+        value = ReviewedRelease.totalFee(release);
+        PoaManagerHub hub = PoaManagerHub(payable(release.hub));
+        (controller, scheduleCall, executeCall) =
+            ReviewedRelease.preparation(hub, abi.encodeCall(hub.executeReviewed, (release)), release.validUntil, value);
+    }
+}
+
+/// @notice Produce governance and public timelock calls for a destination-only repair.
+contract PrepareReviewedRepair is Script {
+    function run()
+        public
+        view
+        returns (address controller, bytes memory scheduleCall, bytes memory executeCall, uint256 value)
+    {
+        PoaManagerHub hub = PoaManagerHub(payable(vm.envAddress("HUB")));
+        (RemoteCommand.Destination memory destination, uint64 validUntil) =
+            abi.decode(vm.envBytes("REVIEWED_REPAIR"), (RemoteCommand.Destination, uint64));
+        value = destination.fee;
+        (controller, scheduleCall, executeCall) = ReviewedRelease.preparation(
+            hub, abi.encodeCall(hub.dispatchReviewed, (destination, validUntil)), validUntil, value
+        );
+    }
+}
+
+/// @notice Produce the checked governance schedule and execution calls for an explicitly
+/// reviewed expired-command skip. The exact old envelope digest is verified on the Hub.
+contract PrepareExpiredSkip is Script {
+    function run()
+        public
+        view
+        returns (address controller, bytes memory scheduleCall, bytes memory executeCall, uint256 value)
+    {
+        PoaManagerHub hub = PoaManagerHub(payable(vm.envAddress("HUB")));
+        (uint256 index, RemoteCommand.Envelope memory original) =
+            abi.decode(vm.envBytes("EXPIRED_ENVELOPE"), (uint256, RemoteCommand.Envelope));
+        require(block.timestamp > original.validUntil, "Command still valid");
+        value = vm.envUint("SKIP_DISPATCH_FEE");
+        (controller, scheduleCall, executeCall) = ReviewedRelease.preparation(
+            hub, abi.encodeCall(hub.skipExpired, (index, original)), type(uint64).max, value
+        );
     }
 }

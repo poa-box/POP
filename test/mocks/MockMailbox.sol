@@ -36,7 +36,10 @@ contract MockMailbox {
 
         // Immediately deliver to the recipient (synchronous simulation)
         address target = address(uint160(uint256(recipientAddress)));
-        IMessageRecipient(target).handle(localDomain, bytes32(uint256(uint160(msg.sender))), messageBody);
+        uint32 origin = localDomain;
+        localDomain = destinationDomain;
+        IMessageRecipient(target).handle(origin, bytes32(uint256(uint160(msg.sender))), messageBody);
+        localDomain = origin;
 
         unchecked {
             ++messageCount;

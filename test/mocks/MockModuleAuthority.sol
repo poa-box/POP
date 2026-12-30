@@ -8,8 +8,26 @@ import {AccessV2PermKeys} from "../../src/libs/AccessV2PermKeys.sol";
 ///         subject ownership; production modules only call this authority interface. Real authority
 ///         folding and activation are exercised by MembershipAuthority and AccessV2Acceptance tests.
 contract MockModuleAuthority {
+    mapping(uint256 => bool) public subjectDefaultAllow;
+
     IHats private immutable members;
     address public immutable executor;
+    uint256 private version;
+
+    function electorateVersion() external view returns (uint256) {
+        return version;
+    }
+
+    mapping(uint256 => uint256) private subjectVersions;
+
+    function electorateVersion(uint256 subject) external view returns (uint256) {
+        return subject == 0 ? 0 : subjectVersions[subject] + 1;
+    }
+
+    function touchSubject(uint256 subject) external {
+        ++subjectVersions[subject];
+    }
+
     mapping(bytes32 => uint256[]) private subjects;
     mapping(uint256 => mapping(bytes32 => uint256)) private masks;
     uint256[] private maskSubjects;
@@ -21,6 +39,7 @@ contract MockModuleAuthority {
 
     function setSubjects(bytes32 key, uint256[] memory ids) external {
         subjects[key] = ids;
+        ++version;
     }
 
     function setMask(uint256 subject, bytes32 ctx, uint256 word) external {

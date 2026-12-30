@@ -13,7 +13,7 @@ import {DeployHelper} from "../helpers/DeployHelper.s.sol";
 import {ImplementationRegistry} from "../../src/ImplementationRegistry.sol";
 import {PoaManager} from "../../src/PoaManager.sol";
 import {OrgRegistry} from "../../src/OrgRegistry.sol";
-import {OrgDeployer, ITaskManagerBootstrap} from "../../src/OrgDeployer.sol";
+import {OrgDeployer} from "../../src/OrgDeployer.sol";
 import {PaymasterHub} from "../../src/PaymasterHub.sol";
 import {AuthorityRouter} from "../../src/AuthorityRouter.sol";
 import {DefaultGlobalRules} from "../helpers/DefaultGlobalRules.sol";
@@ -26,12 +26,18 @@ import {ModulesFactory} from "../../src/factories/ModulesFactory.sol";
 
 // Cross-chain
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
+import {HybridVoting} from "../../src/HybridVoting.sol";
+import {IMembershipAuthority} from "../../src/interfaces/IMembershipAuthority.sol";
+import {Executor} from "../../src/Executor.sol";
+import {ProtocolGenesis} from "../helpers/ProtocolGenesis.sol";
+import {ProtocolCustody} from "../helpers/ProtocolCustody.sol";
+import {ProtocolTimelock} from "../../src/ProtocolTimelock.sol";
+import {SwitchableBeacon} from "../../src/SwitchableBeacon.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
+import {IMailbox} from "../../src/crosschain/interfaces/IHyperlane.sol";
 import {PoaManagerSatellite} from "../../src/crosschain/PoaManagerSatellite.sol";
 
 // Config structs
-import {IHybridVotingInit} from "../../src/libs/ModuleDeploymentLib.sol";
-import {RoleConfigStructs} from "../../src/libs/RoleConfigStructs.sol";
 
 // ════════════════════════════════════════════════════════════════
 //  STEP 1: Deploy Home Chain
@@ -68,6 +74,7 @@ contract DeployHomeChain is DeployHelper {
     /*═══════════════════════════ RESULT STRUCTS ═══════════════════════════*/
 
     struct InfraResult {
+        address timelock;
         address poaManager;
         address implRegistry;
         address orgRegistry;
@@ -114,6 +121,10 @@ contract DeployHomeChain is DeployHelper {
 
         // 4. Deploy governance org
         OrgDeployer.DeploymentResult memory orgResult = _deployGovernanceOrg(infra, deployer);
+
+        address canceller = vm.envAddress("GOVERNANCE_CANCELLER");
+        require(canceller != deployer, "Use an independent canceller");
+        infra.timelock = address(new ProtocolTimelock(orgResult.executor, canceller, vm.envUint("GOVERNANCE_DELAY")));
 
         // 5. Fund Executor with ETH for Hyperlane fees
         (bool sent,) = payable(orgResult.executor).call{value: 0.005 ether}("");
@@ -352,118 +363,7 @@ contract DeployHomeChain is DeployHelper {
         internal
         returns (OrgDeployer.DeploymentResult memory)
     {
-        OrgDeployer.DeploymentParams memory params;
-
-        // Org metadata from env vars (IPFS CID sha256 digests, optional — defaults to bytes32(0))
-        bytes32 orgMetadata = vm.envOr("ORG_METADATA_HASH", bytes32(0));
-        string memory memberImage = vm.envOr("MEMBER_ROLE_IMAGE", string(""));
-        bytes32 memberMetadata = vm.envOr("MEMBER_ROLE_METADATA", bytes32(0));
-        string memory contributorImage = vm.envOr("CONTRIBUTOR_ROLE_IMAGE", string(""));
-        bytes32 contributorMetadata = vm.envOr("CONTRIBUTOR_ROLE_METADATA", bytes32(0));
-
-        params.orgId = keccak256("poa");
-        params.orgName = "Poa";
-        params.metadataHash = orgMetadata;
-        params.registryAddr = infra.globalAccountRegistry;
-        params.deployerAddress = deployer;
-        params.deployerUsername = vm.envOr("DEPLOYER_USERNAME", string("hudsonhrh"));
-        params.autoUpgrade = true;
-        params.hybridThresholdPct = 50;
-        params.ddThresholdPct = 50;
-
-        // --- Roles ---
-        params.roles = new RoleConfigStructs.RoleConfig[](2);
-
-        // Role 0: MEMBER (can vote, requires 1 vouch from CONTRIBUTOR)
-        address[] memory emptyAddrs = new address[](0);
-        params.roles[0] = RoleConfigStructs.RoleConfig({
-            name: "MEMBER",
-            image: memberImage,
-            metadataCID: memberMetadata,
-            canVote: true,
-            open: false, // vouch-gated, not self-claimable
-            maxMembers: 0,
-            vouching: RoleConfigStructs.RoleVouchingConfig({enabled: true, quorum: 1, voucherRoleIndex: 1}),
-            distribution: RoleConfigStructs.RoleDistributionConfig({
-                mintToDeployer: false, additionalWearers: emptyAddrs
-            })
-        });
-
-        // Role 1: CONTRIBUTOR (can create tasks/projects/approve, deployer gets this)
-        params.roles[1] = RoleConfigStructs.RoleConfig({
-            name: "CONTRIBUTOR",
-            image: contributorImage,
-            metadataCID: contributorMetadata,
-            canVote: true,
-            open: false,
-            maxMembers: 0,
-            vouching: RoleConfigStructs.RoleVouchingConfig({enabled: false, quorum: 0, voucherRoleIndex: 0}),
-            distribution: RoleConfigStructs.RoleDistributionConfig({
-                mintToDeployer: true, additionalWearers: emptyAddrs
-            })
-        });
-
-        // --- Groups ---
-        // "Contributors" is the group restricted polls and manager delegation point at.
-        params.groups = new RoleConfigStructs.GroupConfig[](1);
-        uint256[] memory contributorOnly = new uint256[](1);
-        contributorOnly[0] = 1;
-        params.groups[0] = RoleConfigStructs.GroupConfig({name: "Contributors", memberRoleIndices: contributorOnly});
-
-        // --- Voting Classes ---
-        params.hybridClasses = new IHybridVotingInit.ClassConfig[](2);
-        uint256[] memory emptyHatIds = new uint256[](0);
-
-        // Class 0: DIRECT participation (60%)
-        params.hybridClasses[0] = IHybridVotingInit.ClassConfig({
-            strategy: IHybridVotingInit.ClassStrategy.DIRECT,
-            slicePct: 60,
-            quadratic: false,
-            minBalance: 0,
-            asset: address(0),
-            hatIds: emptyHatIds
-        });
-
-        // Class 1: ERC20_BAL token-weighted (40%, quadratic)
-        params.hybridClasses[1] = IHybridVotingInit.ClassConfig({
-            strategy: IHybridVotingInit.ClassStrategy.ERC20_BAL,
-            slicePct: 40,
-            quadratic: true,
-            minBalance: 0,
-            asset: address(0),
-            hatIds: emptyHatIds
-        });
-
-        // --- Role Assignments ---
-        // quickJoinRoles: empty (must be vouched for MEMBER)
-        // tokenMemberRoles: [0, 1] → bitmap = 0b11 = 3
-        // tokenApproverRoles: [1] → bitmap = 0b10 = 2
-        // taskCreatorRoles: [1] → bitmap = 2
-        // educationCreatorRoles: [1] → bitmap = 2
-        // educationMemberRoles: [0, 1] → bitmap = 3
-        // hybridProposalCreatorRoles: [1] → bitmap = 2
-        // ddVotingRoles: [0, 1] → bitmap = 3
-        // ddCreatorRoles: [1] → bitmap = 2
-        params.roleAssignments = OrgDeployer.RoleAssignments({
-            quickJoinRolesBitmap: 0,
-            tokenMemberRolesBitmap: 3,
-            tokenApproverRolesBitmap: 2,
-            taskCreatorRolesBitmap: 2,
-            educationCreatorRolesBitmap: 2,
-            educationMemberRolesBitmap: 3,
-            hybridProposalCreatorRolesBitmap: 2,
-            ddVotingRolesBitmap: 3,
-            ddCreatorRolesBitmap: 2
-        });
-
-        // --- Other Config ---
-        params.ddInitialTargets = new address[](0);
-        params.metadataAdminRoleIndex = 1; // CONTRIBUTOR holds SUBJECT_RENAME
-        params.educationHubConfig = ModulesFactory.EducationHubConfig({enabled: true});
-        params.passkeyEnabled = false;
-        // bootstrap is left default (empty)
-        params.paymasterConfig.operatorRoleIndex = type(uint256).max; // skip operator, admin-subject only
-
+        OrgDeployer.DeploymentParams memory params = ProtocolGenesis.paramsFor(infra.globalAccountRegistry, deployer);
         console.log("\nDeploying governance org: Poa");
 
         OrgDeployer.DeploymentResult memory result = OrgDeployer(infra.orgDeployer).deployFullOrg(params);
@@ -515,6 +415,7 @@ contract DeployHomeChain is DeployHelper {
         vm.serializeAddress(home, "accessFactory", infra.accessFactory);
         vm.serializeAddress(home, "modulesFactory", infra.modulesFactory);
         vm.serializeAddress(home, "hub", hub);
+        vm.serializeAddress(home, "timelock", infra.timelock);
         string memory homeJson = vm.serializeString(home, "governance", govJson);
 
         // Build root object
@@ -629,6 +530,16 @@ contract DeploySatellite is DeployHelper {
         // 8. Transfer PoaManager ownership to Satellite (MUST BE LAST)
         pm.transferOwnership(address(satellite));
         console.log("PoaManager ownership transferred to Satellite");
+        address controller = vm.envAddress("SATELLITE_TIMELOCK");
+        ProtocolCustody.verify(
+            controller,
+            vm.envAddress("SATELLITE_PROPOSER"),
+            vm.envAddress("SATELLITE_CANCELLER"),
+            vm.envUint("SATELLITE_DELAY"),
+            vm.envBytes32("SATELLITE_TIMELOCK_RUNTIME_HASH")
+        );
+        satellite.transferOwnership(controller);
+        console.log("Local timelock must accept satellite ownership:", controller);
 
         vm.stopBroadcast();
 
@@ -773,6 +684,8 @@ contract DeploySatellite is DeployHelper {
 
         string memory satObj = "satellite_state";
         vm.serializeUint(satObj, "domain", uint256(satDomain));
+        vm.serializeUint(satObj, "chainId", block.chainid);
+        vm.serializeAddress(satObj, "timelock", vm.envAddress("SATELLITE_TIMELOCK"));
         vm.serializeAddress(satObj, "satellite", address(satellite));
         vm.serializeAddress(satObj, "poaManager", address(pm));
         vm.serializeAddress(satObj, "implRegistry", address(reg));
@@ -831,7 +744,72 @@ contract DeploySatellite is DeployHelper {
  *   forge script script/MainDeploy.s.sol:RegisterAndTransfer \
  *     --rpc-url $HOME_RPC --broadcast
  */
-contract RegisterAndTransfer is Script {
+abstract contract ProtocolDeploymentChecks is Script {
+    function _verifyPinnedGovernance(string memory state, address executor) internal {
+        OrgRegistry registry = OrgRegistry(vm.parseJsonAddress(state, ".homeChain.orgRegistry"));
+        string[8] memory modules = [
+            "Executor",
+            "HybridVoting",
+            "DirectDemocracyVoting",
+            "MembershipAuthority",
+            "QuickJoin",
+            "ParticipationToken",
+            "TaskManager",
+            "EducationHub"
+        ];
+        for (uint256 i; i < modules.length; ++i) {
+            bytes32 id = keccak256(abi.encodePacked(keccak256("poa"), keccak256(bytes(modules[i]))));
+            SwitchableBeacon beacon = SwitchableBeacon(registry.getContractBeacon(id));
+            address proxy = registry.getOrgContract(keccak256("poa"), keccak256(bytes(modules[i])));
+            ProtocolGenesis.verifyProxy(proxy, address(beacon));
+            require(
+                beacon.owner() == executor && beacon.pendingOwner() == address(0)
+                    && beacon.mode() == SwitchableBeacon.Mode.Static,
+                "Unpinned governance dependency"
+            );
+            require(
+                beacon.implementation().codehash == vm.envBytes32(string.concat("EXPECTED_HASH_", modules[i])),
+                "Unreviewed implementation"
+            );
+        }
+    }
+
+    function _verifyElectorate(string memory state, address executor) internal {
+        bytes32 org = keccak256("poa");
+        OrgRegistry registry = OrgRegistry(vm.parseJsonAddress(state, ".homeChain.orgRegistry"));
+        HybridVoting governor = HybridVoting(registry.getOrgContract(org, keccak256("HybridVoting")));
+        require(
+            Executor(payable(executor)).allowedCaller() == address(governor)
+                && Executor(payable(executor)).owner() == address(0),
+            "Wrong executor custody"
+        );
+        IMembershipAuthority authority = IMembershipAuthority(governor.membershipAuthority());
+        require(
+            address(authority) == registry.getOrgContract(org, keccak256("MembershipAuthority"))
+                && authority.executor() == executor,
+            "Wrong membership authority"
+        );
+        address[] memory voters = vm.envAddress("GENESIS_VOTERS", ",");
+        uint256 quorum = governor.quorum();
+        require(
+            voters.length > 0 && quorum <= voters.length && quorum == vm.envUint("GOVERNANCE_QUORUM")
+                && governor.thresholdPct() == vm.envUint("GOVERNANCE_THRESHOLD_PCT"),
+            "Voting policy mismatch"
+        );
+        ProtocolGenesis.verifySeats(registry, org, governor, authority, voters);
+        ProtocolGenesis.verifyHistory(
+            registry, org, address(authority), executor, vm.envUint("GOVERNANCE_ORG_DEPLOYMENT_BLOCK")
+        );
+        address[] memory libraries = vm.envAddress("GOVERNANCE_LINKED_LIBRARIES", ",");
+        bytes32[] memory hashes = vm.envBytes32("GOVERNANCE_LIBRARY_HASHES", ",");
+        require(libraries.length > 0 && libraries.length == hashes.length, "Missing library manifest");
+        for (uint256 i; i < libraries.length; ++i) {
+            require(libraries[i].code.length > 0 && libraries[i].codehash == hashes[i], "Unreviewed library");
+        }
+    }
+}
+
+contract RegisterAndTransfer is ProtocolDeploymentChecks {
     function run() public {
         uint256 deployerKey = vm.envUint("PRIVATE_KEY");
         uint256 numSatellites = vm.envUint("NUM_SATELLITES");
@@ -846,6 +824,8 @@ contract RegisterAndTransfer is Script {
         console.log("Executor:", executorAddr);
         console.log("Satellites to register:", numSatellites);
 
+        _verifyPinnedGovernance(state, executorAddr);
+        _verifyElectorate(state, executorAddr);
         vm.startBroadcast(deployerKey);
 
         PoaManagerHub hub = PoaManagerHub(payable(hubAddr));
@@ -883,15 +863,23 @@ contract RegisterAndTransfer is Script {
             console.log("Registered satellite domain:", domain, "at", satAddr);
         }
 
-        // Transfer Hub ownership to Executor (governance now controls upgrades)
-        hub.transferOwnership(executorAddr);
-        console.log("\nHub ownership transferred to Executor:", executorAddr);
+        address timelock = vm.parseJsonAddress(state, ".homeChain.timelock");
+        ProtocolCustody.verify(
+            timelock,
+            executorAddr,
+            vm.envAddress("GOVERNANCE_CANCELLER"),
+            vm.envUint("GOVERNANCE_DELAY"),
+            vm.envBytes32("GOVERNANCE_TIMELOCK_RUNTIME_HASH")
+        );
+        if (hub.owner() != timelock && hub.pendingOwner() != timelock) hub.transferOwnership(timelock);
+        console.log("Hub nominated target-side controller:", timelock);
 
         vm.stopBroadcast();
 
-        console.log("\n=== Registration & Transfer Complete ===");
-        console.log("Governance chain is now fully wired:");
-        console.log("  HybridVoting -> Executor -> Hub -> PoaManager");
+        console.log(
+            "Governance must schedule hub.acceptOwnership through the timelock, then execute it after the delay."
+        );
+        console.log("VerifyDeployment is the final custody gate.");
     }
 }
 
@@ -908,14 +896,8 @@ contract RegisterAndTransfer is Script {
  *   forge script script/MainDeploy.s.sol:VerifyDeployment \
  *     --rpc-url $HOME_RPC
  */
-contract VerifyDeployment is Script {
-    function _staticCall(address target, bytes memory data) internal view returns (bytes memory) {
-        (bool ok, bytes memory ret) = target.staticcall(data);
-        require(ok, "staticcall failed");
-        return ret;
-    }
-
-    function run() public view {
+contract VerifyDeployment is ProtocolDeploymentChecks {
+    function run() public {
         string memory state = vm.readFile("script/config/main-deploy-state.json");
         address hubAddr = vm.parseJsonAddress(state, ".homeChain.hub");
         address executorAddr = vm.parseJsonAddress(state, ".homeChain.governance.executor");
@@ -928,10 +910,25 @@ contract VerifyDeployment is Script {
         uint256 passed;
 
         // Check Hub owner
+        address timelock = vm.parseJsonAddress(state, ".homeChain.timelock");
+        ProtocolCustody.verify(
+            timelock,
+            executorAddr,
+            vm.envAddress("GOVERNANCE_CANCELLER"),
+            vm.envUint("GOVERNANCE_DELAY"),
+            vm.envBytes32("GOVERNANCE_TIMELOCK_RUNTIME_HASH")
+        );
+        address expectedMailbox = vm.envAddress("HUB_MAILBOX");
+        require(
+            expectedMailbox.code.length != 0 && address(PoaManagerHub(payable(hubAddr)).mailbox()) == expectedMailbox
+                && PoaManagerHub(payable(hubAddr)).mailbox().localDomain()
+                    == vm.parseJsonUint(state, ".homeChain.hubDomain"),
+            "Wrong home mailbox"
+        );
         address hubOwner = PoaManagerHub(payable(hubAddr)).owner();
         console.log("\nHub owner:", hubOwner);
-        console.log("Expected (Executor):", executorAddr);
-        bool hubCheck = hubOwner == executorAddr;
+        console.log("Expected (timelock):", timelock);
+        bool hubCheck = hubOwner == timelock && PoaManagerHub(payable(hubAddr)).pendingOwner() == address(0);
         console.log("Hub ownership:", hubCheck ? "PASS" : "FAIL");
         checks++;
         if (hubCheck) passed++;
@@ -940,15 +937,15 @@ contract VerifyDeployment is Script {
         address pmOwner = PoaManager(pmAddr).owner();
         console.log("\nPoaManager owner:", pmOwner);
         console.log("Expected (Hub):", hubAddr);
-        bool pmCheck = pmOwner == hubAddr;
+        bool pmCheck = ProtocolCustody.manages(PoaManagerHub(payable(hubAddr)), PoaManager(pmAddr));
         console.log("PoaManager ownership:", pmCheck ? "PASS" : "FAIL");
         checks++;
         if (pmCheck) passed++;
 
         // Check satellite count
-        uint256 satCount = PoaManagerHub(payable(hubAddr)).satelliteCount();
-        console.log("\nRegistered satellites:", satCount);
-        bool satCheck = satCount > 0;
+
+        console.log("\nActive satellites:", PoaManagerHub(payable(hubAddr)).activeSatelliteCount());
+        bool satCheck = PoaManagerHub(payable(hubAddr)).activeSatelliteCount() == vm.envUint("NUM_SATELLITES");
         console.log("Has satellites:", satCheck ? "PASS" : "WARNING - none registered");
         checks++;
         if (satCheck) passed++;
@@ -961,48 +958,86 @@ contract VerifyDeployment is Script {
         checks++;
         if (execCheck) passed++;
 
-        // Check OrgDeployer is set as orgRegistrar on PaymasterHub
+        // Check both authorities that can register organizations with this paymaster.
         address paymasterAddr = vm.parseJsonAddress(state, ".homeChain.paymasterHub");
-        // Note: We can't directly read orgRegistrar from PaymasterHub (it's in private storage),
-        // but we verify OrgDeployer exists
-        bool deployerCheck = orgDeployerAddr.code.length > 0;
-        console.log("\nOrgDeployer has code:", deployerCheck ? "PASS" : "FAIL");
+        PaymasterHub paymaster = PaymasterHub(payable(paymasterAddr));
+        bool authorityCheck = ProtocolGenesis.paymasterAuthorityReady(paymaster, orgDeployerAddr, pmAddr);
+        console.log("Paymaster registrar and manager:", authorityCheck ? "PASS" : "FAIL");
         checks++;
-        if (deployerCheck) passed++;
+        if (authorityCheck) passed++;
 
         // Check PaymasterHub onboarding config
         address registryAddr = vm.parseJsonAddress(state, ".homeChain.globalAccountRegistry");
-        (uint128 maxGas, uint128 dailyLimit,, bool onboardingEnabled, address accountRegistry) = abi.decode(
-            _staticCall(paymasterAddr, abi.encodeWithSignature("getOnboardingConfig()")),
-            (uint128, uint128, uint128, bool, address)
-        );
-        console.log("\nOnboarding enabled:", onboardingEnabled ? "true" : "false");
-        bool onboardingCheck = onboardingEnabled && accountRegistry == registryAddr && accountRegistry != address(0);
-        console.log("Onboarding registry:", accountRegistry);
+        bool onboardingCheck = ProtocolGenesis.onboardingReady(paymaster, registryAddr);
         console.log("Expected registry:", registryAddr);
         console.log("Onboarding config:", onboardingCheck ? "PASS" : "FAIL");
         checks++;
         if (onboardingCheck) passed++;
 
         // Check solidarity distribution is unpaused
-        (uint256 solBalance,,, bool distPaused) = abi.decode(
-            _staticCall(paymasterAddr, abi.encodeWithSignature("getSolidarityFund()")),
-            (uint256, uint256, uint256, bool)
-        );
-        console.log("\nSolidarity balance:", solBalance);
-        bool solidarityCheck = solBalance > 0 && !distPaused;
-        console.log("Distribution paused:", distPaused ? "true" : "false");
+        PaymasterHub.SolidarityFund memory solidarity = paymaster.getSolidarityFund();
+        console.log("\nSolidarity balance:", solidarity.balance);
+        bool solidarityCheck = solidarity.balance > 0 && !solidarity.distributionPaused;
+        console.log("Distribution paused:", solidarity.distributionPaused ? "true" : "false");
         console.log("Solidarity fund:", solidarityCheck ? "PASS" : "FAIL");
         checks++;
         if (solidarityCheck) passed++;
 
+        _verifySatellites(PoaManagerHub(payable(hubAddr)));
+        _verifyPinnedGovernance(state, executorAddr);
+        _verifyElectorate(state, executorAddr);
         // Summary
         console.log("\n=== Verification Summary ===");
         console.log("Passed:", passed, "/", checks);
         if (passed == checks) {
             console.log("All checks PASSED");
         } else {
-            console.log("SOME CHECKS FAILED or WARNINGS - review above");
+            revert("Deployment verification failed");
+        }
+    }
+
+    function _verifySatellites(PoaManagerHub hub) internal {
+        uint256 count = hub.satelliteCount();
+        if (count == 0) return;
+        uint256 homeFork = vm.activeFork();
+        for (uint256 i; i < count; ++i) {
+            (uint32 domain, bytes32 remote, bool active) = hub.satellites(i);
+            if (!active) continue;
+            string memory label = vm.toString(domain);
+            string memory state = vm.readFile(string.concat("script/config/satellite-state-", label, ".json"));
+            uint32 origin =
+                uint32(vm.parseJsonUint(vm.readFile("script/config/main-deploy-state.json"), ".homeChain.hubDomain"));
+            vm.createSelectFork(vm.envString(string.concat("SATELLITE_RPC_", label)));
+            require(block.chainid == vm.parseJsonUint(state, ".chainId"), "Wrong satellite chain");
+            PoaManagerSatellite satellite = PoaManagerSatellite(vm.parseJsonAddress(state, ".satellite"));
+            require(
+                satellite.mailbox() == vm.envAddress(string.concat("SATELLITE_MAILBOX_", label))
+                    && IMailbox(satellite.mailbox()).localDomain() == domain,
+                "Wrong satellite mailbox"
+            );
+            require(remote == bytes32(uint256(uint160(address(satellite)))), "Wrong satellite recipient");
+            require(
+                satellite.hubDomain() == origin && satellite.hubAddress() == bytes32(uint256(uint160(address(hub)))),
+                "Wrong origin"
+            );
+            address expected = vm.parseJsonAddress(state, ".timelock");
+            require(
+                satellite.owner() == expected && satellite.pendingOwner() == address(0),
+                "Satellite ownership incomplete"
+            );
+            ProtocolCustody.verify(
+                expected,
+                vm.envAddress(string.concat("SATELLITE_PROPOSER_", label)),
+                vm.envAddress(string.concat("SATELLITE_CANCELLER_", label)),
+                vm.envUint(string.concat("SATELLITE_DELAY_", label)),
+                vm.envBytes32(string.concat("SATELLITE_TIMELOCK_RUNTIME_HASH_", label))
+            );
+            require(
+                address(satellite.poaManager()) == vm.parseJsonAddress(state, ".poaManager")
+                    && satellite.poaManager().owner() == address(satellite),
+                "Wrong satellite manager"
+            );
+            vm.selectFork(homeFork);
         }
     }
 }

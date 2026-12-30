@@ -12,6 +12,7 @@ import {IMembershipAuthority} from "../../src/interfaces/IMembershipAuthority.so
 import {IAuthorityRouter} from "../../src/interfaces/IAuthorityRouter.sol";
 import {IExecutor} from "../../src/Executor.sol";
 import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.sol";
+import {GovernorSchedule} from "../helpers/GovernorSchedule.sol";
 
 /*
  * ============================================================================
@@ -31,7 +32,7 @@ import {DeterministicDeployer} from "../../src/crosschain/DeterministicDeployer.
  *
  *  2. GenerateBatches (FORK, no broadcast): build the §6 seed + cutover batches from
  *     LIVE state and write proposal-ready JSON to script/accessv2/out/<org>.*.json.
- *     The org crafts each batch as a 1-option executable HybridVoting proposal (the
+ *     The org crafts each batch as a two-option executable (last option rejects) HybridVoting proposal (the
  *     frontend flow), IN ORDER, finalizing each with an EXPLICIT gas limit:
  *       cast send <HV> 'announceWinner(uint256)' <id> --gas-limit <per-JSON figure>
  *     REGENERATE immediately before the cutover proposal is created (delta-seed:
@@ -71,7 +72,7 @@ abstract contract MigrateOrgBase is OrgCatalog {
     // embed sim-ephemeral protocol addresses (freshly-deployed router/verifier on the fork) and must
     // NEVER clobber the production artifacts GenerateBatches writes to out/ directly.
     string internal _outSubdir = "";
-    uint32 internal constant VOTE_MINUTES = 10; // sim cadence; real proposals use org-chosen durations
+    uint32 internal constant VOTE_MINUTES = 10; // historical HybridVoting floor
 
     /*──────────────────── DD CREATE2 predeploy (shared by broadcast + sim) ────────────────────*/
 
@@ -129,7 +130,7 @@ abstract contract MigrateOrgBase is OrgCatalog {
     /*──────────────────── Real governance loop (create → vote → warp → announce) ────────────────────*/
 
     /// @dev Drive one batch through the org's REAL HybridVoting: a live creator-hat wearer creates a
-    ///      1-option executable proposal, live member wearers vote it, warp past close, announceWinner
+    ///      two-option executable (last option rejects) proposal, live member wearers vote it, warp past close, announceWinner
     ///      with an explicit stipend (measured — the ops gas-limit figure). Reverts if invalid.
     function _govern(OrgSpec memory s, IExecutor.Call[] memory batch, string memory title, address[] memory candidates)
         internal
@@ -138,16 +139,17 @@ abstract contract MigrateOrgBase is OrgCatalog {
         address creator = _findLegacyCreator(s, candidates);
         require(creator != address(0), "no live creator-hat wearer among candidates");
 
-        IExecutor.Call[][] memory batches = new IExecutor.Call[][](1);
+        IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
         batches[0] = batch;
         id = IHVGov(s.hv).proposalsCount();
         // A7: HybridVotingProposals._initProposal SSTOREs the ENTIRE batches calldata,
         // so createProposal — not announceWinner — is often the most expensive tx in the ceremony and is
         // the one orgs pay for via a sponsored passkey userOp. Measure it so ops can size the userOp gas
         // and confirm the HV createProposal rulebook hint (0 == uncapped) cannot hint-reject it.
+        uint32 duration = GovernorSchedule.voteMinutes(s.hv, VOTE_MINUTES);
         uint256 c0 = gasleft();
         vm.prank(creator);
-        IHVGov(s.hv).createProposal(bytes(title), bytes32(0), VOTE_MINUTES, 1, batches, new uint256[](0));
+        IHVGov(s.hv).createProposal(bytes(title), bytes32(0), duration, 2, batches, new uint256[](0));
         createGas = c0 - gasleft();
 
         // Vote with every candidate who can (quorum is participation-based; cast the widest net).
@@ -164,17 +166,33 @@ abstract contract MigrateOrgBase is OrgCatalog {
         }
         require(voted > 0, "no candidate could vote the proposal");
 
-        vm.warp(vm.getBlockTimestamp() + uint256(VOTE_MINUTES) * 60 + 60);
+        (uint256 earliest,) = GovernorSchedule.executionWindow(s.hv, id);
+        vm.warp(earliest);
 
         // Explicit stipend mirrors the broadcast --gas-limit; measured so ops can size the live call
         // (CLAUDE.md: announceWinner's try/catch makes eth_estimateGas under-fund the tx).
+        vm.recordLogs();
         uint256 g0 = gasleft();
-        (, bool valid) = HVAnnounce(s.hv).announceWinner{gas: 12_000_000}(id);
+        (uint256 winner, bool valid) = HVAnnounce(s.hv).announceWinner{gas: 12_000_000}(id);
         gasUsed = g0 - gasleft();
-        require(valid, "proposal did not reach a valid outcome (quorum?)");
+        require(valid && winner == 0, "binding action did not win");
+        _requireExecution(s.executor, id, batch.length);
         console.log(string.concat("  [gov] ", title, " proposal #"), id);
         console.log("        voters:", voted, "announceWinner gas:", gasUsed);
         console.log("        createProposal gas:", createGas);
+    }
+
+    function _requireExecution(address executor, uint256 id, uint256 expectedCalls) internal {
+        VmSafe.Log[] memory logs = vm.getRecordedLogs();
+        bytes32 topic = keccak256("BatchExecuted(uint256,uint256)");
+        for (uint256 i; i < logs.length; ++i) {
+            VmSafe.Log memory entry = logs[i];
+            if (
+                entry.emitter == executor && entry.topics.length == 2 && entry.topics[0] == topic
+                    && uint256(entry.topics[1]) == id && abi.decode(entry.data, (uint256)) == expectedCalls
+            ) return;
+        }
+        revert("expected Executor.BatchExecuted receipt missing");
     }
 
     function _findLegacyCreator(OrgSpec memory s, address[] memory candidates) internal view returns (address) {
@@ -467,7 +485,7 @@ abstract contract MigrateOrgBase is OrgCatalog {
             vm.toString(s.hv),
             "\",\n  \"announceWinnerGasLimit\": ",
             vm.toString(_announceGasLimit(s)),
-            ",\n  \"note\": \"1-option executable proposal; finalize with an explicit --gas-limit (announceWinner try/catch defeats eth_estimateGas). This is the per-org runbook figure; see MIGRATION-RUNBOOK.md gas table.\",\n  \"calls\": ["
+            ",\n  \"note\": \"two-option executable (last option rejects) proposal; finalize with an explicit --gas-limit (announceWinner try/catch defeats eth_estimateGas). This is the per-org runbook figure; see MIGRATION-RUNBOOK.md gas table.\",\n  \"calls\": ["
         );
         for (uint256 i; i < batch.length; ++i) {
             json = string.concat(
@@ -517,7 +535,7 @@ interface HVAnnounce {
 contract PredeployAuthority is MigrateOrgBase {
     function run() public {
         OrgSpec memory s = _specByKey(vm.envString("ORG"));
-        uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
+        uint256 key = vm.envUint(vm.envExists("PRIVATE_KEY") ? "PRIVATE_KEY" : "DEPLOYER_PRIVATE_KEY");
         address predicted = _predictedAuthority(s);
         console.log(string.concat("\n=== PREDEPLOY authority proxy: ", s.name, " ==="));
         console.log("  predicted:", predicted);
@@ -625,15 +643,23 @@ contract SimMigratePoa is MigrateOrgBase {
 /* ════════════════════════════ 4. CLI proposal helpers (broadcast) ════════════════════════════ */
 
 /// @notice BROADCAST: create ONE migration proposal from a generated JSON, as a creator-hat wearer.
-///         Env: ORG=TEST6|DP|KUBI|POA, KIND=seed|cutover, INDEX=N, MINUTES (vote window, default 15).
-///         Prints the proposal id plus the exact vote/announce commands for it.
+///         Env: ORG=TEST6|DP|KUBI|POA, KIND=seed|cutover, INDEX=N. MINUTES defaults to 15 or the org minimum.
+///         Emits the expected calldata hash for the receipt-based proposal ID resolver.
 contract CreateMigrationProposal is MigrateOrgBase {
     function run() public {
         OrgSpec memory s = _specByKey(vm.envString("ORG"));
         string memory kind = vm.envString("KIND");
         uint256 idx = vm.envUint("INDEX");
-        uint32 mins = uint32(vm.envOr("MINUTES", uint256(15)));
-        uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
+        uint32 mins = GovernorSchedule.voteMinutes(s.hv, 15);
+        if (vm.envExists("MINUTES")) {
+            uint256 requested = vm.envUint("MINUTES");
+            require(
+                requested >= GovernorSchedule.voteMinutes(s.hv, VOTE_MINUTES) && requested <= 43200,
+                "binding voting window"
+            );
+            mins = uint32(requested);
+        }
+        uint256 key = vm.envUint(vm.envExists("PRIVATE_KEY") ? "PRIVATE_KEY" : "DEPLOYER_PRIVATE_KEY");
 
         string memory path = string.concat(
             vm.projectRoot(), "/script/accessv2/out/", _lower(s.name), ".", kind, ".", vm.toString(idx), ".json"
@@ -655,39 +681,19 @@ contract CreateMigrationProposal is MigrateOrgBase {
                 data: vm.parseJsonBytes(json, string.concat(k, ".data"))
             });
         }
-        IExecutor.Call[][] memory batches = new IExecutor.Call[][](1);
+        IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
         batches[0] = batch;
 
-        uint256 id = IHVGov(s.hv).proposalsCount();
         string memory title = string.concat("Access v2 migration - ", s.name, " ", kind, " ", vm.toString(idx));
+        bytes32 batchHash = keccak256(abi.encode(batch));
+        bytes memory data =
+            abi.encodeCall(IHVGov.createProposal, (bytes(title), batchHash, mins, uint8(2), batches, new uint256[](0)));
+        require(vm.parseJsonAddress(json, ".hybridVoting") == s.hv, "reviewed batch is for another governor");
+        console.log(string.concat("EXPECTED_CALL_HASH ", vm.toString(keccak256(data))));
         vm.startBroadcast(key);
-        IHVGov(s.hv).createProposal(bytes(title), bytes32(0), mins, 1, batches, new uint256[](0));
+        IHVGov(s.hv).createProposal(bytes(title), batchHash, mins, 2, batches, new uint256[](0));
         vm.stopBroadcast();
-
-        uint256 gasLimit = vm.parseJsonUint(json, ".announceWinnerGasLimit");
-        console.log(
-            string.concat("CREATED proposal #", vm.toString(id), " on ", s.name, " (", vm.toString(n), " calls)")
-        );
-        console.log(
-            string.concat(
-                "  vote:     ORG=",
-                vm.envString("ORG"),
-                " ID=",
-                vm.toString(id),
-                " forge script ...:VoteMigrationProposal --rpc-url <chain> --broadcast --slow --sender <you>"
-            )
-        );
-        console.log(
-            string.concat(
-                "  announce (after the window): cast send ",
-                vm.toString(s.hv),
-                " 'announceWinner(uint256)' ",
-                vm.toString(id),
-                " --gas-limit ",
-                vm.toString(gasLimit),
-                " --rpc-url <chain> --private-key $DEPLOYER_PRIVATE_KEY"
-            )
-        );
+        console.log("Read NewProposal from the signed transaction for its actual proposal ID.");
     }
 }
 
@@ -696,7 +702,7 @@ contract VoteMigrationProposal is MigrateOrgBase {
     function run() public {
         OrgSpec memory s = _specByKey(vm.envString("ORG"));
         uint256 id = vm.envUint("ID");
-        uint256 key = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
+        uint256 key = vm.envUint(vm.envExists("PRIVATE_KEY") ? "PRIVATE_KEY" : "DEPLOYER_PRIVATE_KEY");
         uint8[] memory idxs = new uint8[](1);
         uint8[] memory wts = new uint8[](1);
         wts[0] = 100;

@@ -22,12 +22,9 @@ contract NoopExecutor is IExecutor {
 
 /**
  * @title HybridVotingSafeConfig
- * @notice H2: the audit flagged that HybridVoting's ERC20_BAL class reads a *live* `balanceOf` with no
- *         per-proposal snapshot (transfer-and-revote / mint-mid-proposal inflation). This is acceptable —
- *         and is left unchanged on-chain — *provided the org is configured safely*: the voting asset is the
- *         soulbound ParticipationToken and mint authority (TaskManager self-review / approvers) is not handed
- *         out broadly. These tests PROVE the safety boundary of a properly-configured org and document, with an
- *         executable example, the exact lever an unsafe config would expose.
+ * @notice Binding polls use the ParticipationToken's historical block checkpoints. The
+ *         fixtures exercise token issuance authority and show that later mints cannot alter
+ *         voting power on an open binding proposal.
  */
 contract HybridVotingSafeConfigTest is Test {
     address owner = vm.addr(1);
@@ -60,6 +57,8 @@ contract HybridVotingSafeConfigTest is Test {
         // Deploy the real (soulbound) ParticipationToken; narrow mint authority to `taskManager`.
         // C-01 fix: setTaskManager is executor-only — the token's executor is `exec`.
         pt = _deployPT();
+        vm.prank(address(exec));
+        pt.setIssuanceLimits(2_000_000 ether, 2_000_000 ether);
         vm.prank(address(exec));
         pt.setTaskManager(taskManager);
         vm.startPrank(taskManager);
@@ -120,12 +119,14 @@ contract HybridVotingSafeConfigTest is Test {
     function _createPoll() internal returns (uint256 id) {
         IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
         batches[0] = new IExecutor.Call[](1);
-        batches[1] = new IExecutor.Call[](1);
+
         batches[0][0] = IExecutor.Call({target: address(0xCA11), value: 0, data: ""});
-        batches[1][0] = IExecutor.Call({target: address(0xCA11), value: 0, data: ""});
+
         uint256[] memory pollHats = new uint256[](0); // open to all MEMBER_HAT wearers
+        vm.warp(block.timestamp + 2);
+        vm.roll(block.number + 1);
         vm.prank(alice);
-        hv.createProposal(bytes("Treasury Spend"), bytes32(0), 30, 2, batches, pollHats);
+        hv.createProposal(bytes("Treasury Spend"), bytes32(0), 1440, 2, batches, pollHats);
         id = hv.proposalsCount() - 1;
     }
 
@@ -202,7 +203,7 @@ contract HybridVotingSafeConfigTest is Test {
         vm.expectRevert(VotingErrors.Unauthorized.selector);
         hv.vote(id, idx, w);
 
-        vm.warp(block.timestamp + 31 minutes);
+        vm.warp(block.timestamp + 3 days);
         (uint256 winner, bool valid) = hv.announceWinner(id);
         assertTrue(valid, "proposal should be valid");
         assertEq(winner, 0, "YES (200 PT) must win over NO (100 PT) despite sock's weightless vote");
@@ -210,26 +211,19 @@ contract HybridVotingSafeConfigTest is Test {
 
     /* ───────────────────── Boundary: the lever an UNSAFE config would expose ───────────────────── */
 
-    /// @notice Documents (executably) WHY the configuration matters: because weight is read live, an actor who
-    ///         *does* hold mint authority can raise their own balance mid-proposal and thereby their vote weight.
-    ///         A properly-configured org keeps this authority narrow (no broad self-review); this test shows the
-    ///         lever exists so the safe-config requirement is concrete rather than assumed.
-    function test_Boundary_MintAuthorityIsTheLever() public {
+    /// @notice Even authorized mints after the snapshot cannot change this ballot.
+    function test_MintAfterSnapshotDoesNotIncreaseBindingPower() public {
         uint256 id = _createPoll();
-
-        // Suppose `sock` were (mis)granted mint authority — stand in for a broadly-granted TaskManager self-review.
-        // We simulate by minting to sock through the authority, then sock votes with the inflated balance.
-        uint256 sockBefore = pt.balanceOf(sock);
         vm.prank(taskManager);
-        pt.mint(sock, 1000 ether); // the inflation a safe config must prevent by restricting this authority
-        assertGt(pt.balanceOf(sock), sockBefore, "mint authority can raise balance mid-proposal (live weight)");
-
-        _vote(alice, id, 0); // YES, 200 PT
-        _vote(sock, id, 1); // NO, 1000 PT (only possible because of the unsafe mint authority)
-
-        vm.warp(block.timestamp + 31 minutes);
-        (uint256 winner,) = hv.announceWinner(id);
-        assertEq(winner, 1, "with mint authority, NO flips the outcome - exactly what safe config must prevent");
+        pt.mint(sock, 1000 ether);
+        vm.expectRevert(VotingErrors.Unauthorized.selector);
+        _vote(sock, id, 1);
+        _vote(alice, id, 0);
+        _vote(bob, id, 1);
+        vm.warp(block.timestamp + 3 days);
+        (uint256 winner, bool valid) = hv.announceWinner(id);
+        assertTrue(valid);
+        assertEq(winner, 0);
     }
 }
 
@@ -292,12 +286,14 @@ contract HybridVotingSafeConfigInvariant is StdInvariant, Test {
         address creator = vm.addr(2);
         IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
         batches[0] = new IExecutor.Call[](1);
-        batches[1] = new IExecutor.Call[](1);
+
         batches[0][0] = IExecutor.Call({target: address(0xCA11), value: 0, data: ""});
-        batches[1][0] = IExecutor.Call({target: address(0xCA11), value: 0, data: ""});
+
         uint256[] memory pollHats = new uint256[](0);
+        vm.warp(block.timestamp + 2);
+        vm.roll(block.number + 1);
         vm.prank(creator);
-        hv.createProposal(bytes("Invariant Poll"), bytes32(0), 60, 2, batches, pollHats);
+        hv.createProposal(bytes("Invariant Poll"), bytes32(0), 1440, 2, batches, pollHats);
         uint256 pid = hv.proposalsCount() - 1;
 
         address[] memory actors = new address[](3);
@@ -310,7 +306,7 @@ contract HybridVotingSafeConfigInvariant is StdInvariant, Test {
 
     /// @notice No sequence of unprivileged voting / transfer / mint attempts can inflate the PT supply.
     ///         Because PT is soulbound and mint is gated, the legitimate weight distribution is immutable,
-    ///         so the live-`balanceOf` tally cannot be gamed under a safe config.
+    ///         while a binding proposal tallies its previously checkpointed voting power.
     function invariant_supplyConstantUnderUnprivilegedActivity() public view {
         assertEq(pt.totalSupply(), initialSupply, "unprivileged activity must never change PT supply");
     }

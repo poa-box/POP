@@ -2,6 +2,13 @@
 pragma solidity ^0.8.20;
 
 library VotingErrors {
+    error InvalidBindingBallot();
+    error ReproposalRequired();
+    error ExecutionTooEarly();
+    error ExecutionExpired();
+    error ElectorateChanged();
+    error InvalidVotingAsset();
+    error RecoveryTooEarly();
     error InvalidConfigKey();
     error Unauthorized();
     error AlreadyVoted();

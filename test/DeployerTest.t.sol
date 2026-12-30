@@ -10,6 +10,7 @@ pragma solidity ^0.8.21;
 ///      and the shared registries need. Doubles as the shared infra base for ZkEmailOrgFlow.
 
 import {Test} from "forge-std/Test.sol";
+import {Vm} from "forge-std/Vm.sol";
 import {BeaconProxy} from "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
 import {ERC1967Proxy} from "@openzeppelin/contracts/proxy/ERC1967/ERC1967Proxy.sol";
 
@@ -18,6 +19,7 @@ import {ImplementationRegistry} from "../src/ImplementationRegistry.sol";
 import {OrgRegistry, NotOrgMetadataAdmin, NotRegistryAdmin, InvalidParam} from "../src/OrgRegistry.sol";
 import {OrgDeployer, ITaskManagerBootstrap} from "../src/OrgDeployer.sol";
 import {GovernanceFactory} from "../src/factories/GovernanceFactory.sol";
+import {RehearseVotingCutover} from "../script/upgrades/RehearseVotingCutover.s.sol";
 import {AccessFactory} from "../src/factories/AccessFactory.sol";
 import {ModulesFactory} from "../src/factories/ModulesFactory.sol";
 import {Executor, IExecutor} from "../src/Executor.sol";
@@ -40,10 +42,15 @@ import {AccessV2Types} from "../src/libs/AccessV2Types.sol";
 import {AccessV2Ids} from "../src/libs/AccessV2Ids.sol";
 import {AccessV2PermKeys} from "../src/libs/AccessV2PermKeys.sol";
 import {RoleConfigStructs} from "../src/libs/RoleConfigStructs.sol";
+import {SwitchableBeacon} from "../src/SwitchableBeacon.sol";
 import {ModuleTypes} from "../src/libs/ModuleTypes.sol";
 import {TaskPerm} from "../src/libs/TaskPerm.sol";
 import {VotingErrors} from "../src/libs/VotingErrors.sol";
 import {IHybridVotingInit} from "../src/libs/ModuleDeploymentLib.sol";
+import {ProtocolTimelock} from "../src/ProtocolTimelock.sol";
+import {ProtocolCustody} from "../script/helpers/ProtocolCustody.sol";
+import {PoaManagerHub} from "../src/crosschain/PoaManagerHub.sol";
+import {ProtocolGenesis} from "../script/helpers/ProtocolGenesis.sol";
 import {DefaultGlobalRules} from "../script/helpers/DefaultGlobalRules.sol";
 import {MockHats} from "./mocks/MockHats.sol";
 
@@ -81,8 +88,9 @@ contract DeployerTest is Test {
 
     function setUp() public virtual {
         mockHats = new MockHats();
-        // PaymasterHub.initialize requires the EntryPoint to have code; nothing here calls into it.
-        vm.etch(ENTRY_POINT_V07, hex"fe");
+        // Fresh hub activation verifies the starting EntryPoint deposit before issuing credit.
+        vm.etch(ENTRY_POINT_V07, hex"00");
+        vm.mockCall(ENTRY_POINT_V07, abi.encodeWithSignature("balanceOf(address)"), abi.encode(uint256(0)));
 
         ImplementationRegistry implRegistryImpl = new ImplementationRegistry();
 
@@ -325,6 +333,219 @@ contract DeployerTest is Test {
         assertEq(AccessV2Ids.embeddedAuthority(AccessV2Ids.newSubjectId(a, 2)), a);
     }
 
+    function testProtocolGenesis_verifiesEmbeddedBeaconForDeployedGovernor() public {
+        OrgDeployer.DeploymentResult memory org = _deployDefaultOrg(ORG_ID);
+        bytes32 id = keccak256(abi.encodePacked(ORG_ID, keccak256("HybridVoting")));
+        ProtocolGenesis.verifyProxy(org.hybridVoting, orgRegistry.getContractBeacon(id));
+        bytes32 ddId = keccak256(abi.encodePacked(ORG_ID, keccak256("DirectDemocracyVoting")));
+        address anotherBeacon = orgRegistry.getContractBeacon(ddId);
+        vm.expectRevert("Wrong governance proxy or dispatch beacon");
+        this.verifyGenesisProxy(org.hybridVoting, anotherBeacon);
+    }
+
+    function verifyGenesisProxy(address proxy, address beacon) external {
+        ProtocolGenesis.verifyProxy(proxy, beacon);
+    }
+
+    function testProtocolGenesis_verifiesRealPaymasterOnboardingConfiguration() public {
+        assertFalse(ProtocolGenesis.onboardingReady(paymasterHub, accountRegProxy));
+        vm.prank(address(poaManager));
+        paymasterHub.setOnboardingConfig(0.01 ether, 1000, 3, true, accountRegProxy);
+        assertTrue(ProtocolGenesis.onboardingReady(paymasterHub, accountRegProxy));
+        assertFalse(ProtocolGenesis.onboardingReady(paymasterHub, address(1)));
+        vm.prank(address(poaManager));
+        paymasterHub.setOnboardingConfig(0.01 ether, 1000, 3, false, accountRegProxy);
+        assertFalse(ProtocolGenesis.onboardingReady(paymasterHub, accountRegProxy));
+    }
+
+    function testPaymasterDeploymentCheckRejectsStaleRegistrarAndManager() public {
+        assertEq(paymasterHub.orgRegistrar(), address(deployer));
+        assertTrue(ProtocolGenesis.paymasterAuthorityReady(paymasterHub, address(deployer), address(poaManager)));
+        assertFalse(ProtocolGenesis.paymasterAuthorityReady(paymasterHub, address(deployer), address(orgRegistry)));
+
+        vm.prank(address(poaManager));
+        paymasterHub.setOrgRegistrar(address(orgRegistry));
+        assertFalse(ProtocolGenesis.paymasterAuthorityReady(paymasterHub, address(deployer), address(poaManager)));
+    }
+
+    function testProtocolGenesis_confinesVotingToGovernanceAssignedSeats() public {
+        vm.setEnv("GENESIS_VOTERS", vm.toString(voter1));
+        vm.setEnv("GOVERNANCE_QUORUM", "1");
+        vm.setEnv("GOVERNANCE_THRESHOLD_PCT", "50");
+        OrgDeployer.DeploymentParams memory single = ProtocolGenesis.paramsFor(accountRegProxy, orgOwner);
+        assertEq(single.hybridQuorum, 1);
+        assertEq(single.ddQuorum, 1);
+        assertEq(single.hybridThresholdPct, 50);
+        assertEq(single.ddThresholdPct, 50);
+
+        vm.setEnv(
+            "GENESIS_VOTERS", string.concat(vm.toString(voter1), ",", vm.toString(voter2), ",", vm.toString(address(5)))
+        );
+        vm.setEnv("GOVERNANCE_QUORUM", "2");
+        vm.setEnv("GOVERNANCE_THRESHOLD_PCT", "51");
+        OrgDeployer.DeploymentParams memory params = ProtocolGenesis.paramsFor(accountRegProxy, orgOwner);
+        vm.prank(orgOwner);
+        OrgDeployer.DeploymentResult memory result = deployer.deployFullOrg(params);
+        IMembershipAuthority authority = IMembershipAuthority(result.membershipAuthority);
+        HybridVoting voting = HybridVoting(result.hybridVoting);
+        address[] memory voters = params.roles[1].distribution.additionalWearers;
+        ProtocolGenesis.verifySeats(orgRegistry, params.orgId, voting, authority, voters);
+        uint256 community = orgRegistry.getRoleHat(params.orgId, 0);
+        uint256 seat = orgRegistry.getRoleHat(params.orgId, 1);
+        address communityMember = makeAddr("community member");
+        vm.prank(voter1);
+        authority.vouch(community, communityMember);
+        vm.prank(communityMember);
+        authority.claim(community);
+        assertTrue(authority.isMember(community, communityMember));
+        assertFalse(authority.eligible(seat, communityMember));
+        assertEq(authority.hasPerm(communityMember, AccessV2PermKeys.DD_VOTE, bytes32(0)), 0);
+        assertEq(voting.getClasses()[0].hatIds[0], seat);
+        ProtocolGenesis.verifySeats(orgRegistry, params.orgId, voting, authority, voters);
+        vm.roll(block.number + 1);
+        vm.warp(block.timestamp + 1);
+        IExecutor.Call[][] memory calls = new IExecutor.Call[][](2);
+        calls[0] = new IExecutor.Call[](1);
+        PoaManagerHub hub = new PoaManagerHub(address(poaManager), address(mockHats));
+        ProtocolTimelock controller = new ProtocolTimelock(result.executor, POA_GUARDIAN, 2 days);
+        hub.transferOwnership(address(controller));
+        bytes memory checked = ProtocolCustody.ownershipAcceptance(hub, address(controller));
+        calls[0][0] = IExecutor.Call(
+            address(controller), 0, abi.encodeCall(controller.schedule, (address(controller), 0, checked, 0, 0, 2 days))
+        );
+        vm.prank(voter1);
+        voting.createProposal("base policy check", bytes32(0), 1440, 2, calls, new uint256[](0));
+        uint256 id = voting.proposalsCount() - 1;
+        uint8[] memory options = new uint8[](1);
+        uint8[] memory weights = new uint8[](1);
+        weights[0] = 100;
+        vm.expectRevert(VotingErrors.Unauthorized.selector);
+        vm.prank(communityMember);
+        voting.vote(id, options, weights);
+        vm.prank(voter1);
+        voting.vote(id, options, weights);
+        vm.prank(voter2);
+        voting.vote(id, options, weights);
+        vm.warp(block.timestamp + 3 days + 1);
+        (, bool valid) = voting.announceWinner(id);
+        assertTrue(valid);
+        assertEq(hub.owner(), address(this));
+        vm.warp(block.timestamp + 2 days);
+        controller.execute(address(controller), 0, checked, 0, 0);
+        assertEq(hub.owner(), address(controller));
+        assertEq(hub.pendingOwner(), address(0));
+        vm.prank(result.executor);
+        ParticipationToken(result.participationToken).setIssuanceLimits(100, 1);
+        vm.expectRevert("Unexpected genesis issuance");
+        this.verifyGenesisSeats(params.orgId, voting, authority, voters);
+
+        vm.startPrank(result.executor);
+        ParticipationToken(result.participationToken).setIssuanceLimits(0, 0);
+        authority.setPerm(seat, AccessV2PermKeys.QJ_AUTOJOIN, bytes32(0), AccessV2PermKeys.EXISTS_BIT | 1);
+        vm.stopPrank();
+        vm.expectRevert("Unexpected hat issuance");
+        this.verifyGenesisSeats(params.orgId, voting, authority, voters);
+    }
+
+    function verifyGenesisSeats(
+        bytes32 org,
+        HybridVoting voting,
+        IMembershipAuthority authority,
+        address[] memory voters
+    ) external view {
+        ProtocolGenesis.verifySeats(orgRegistry, org, voting, authority, voters);
+    }
+
+    function testProtocolGenesis_receiptProvenanceAndSeatOrder() public {
+        bytes32 genesis = keccak256("canonical org creation");
+        address minter = makeAddr("authorized genesis minter");
+        address[] memory voters = new address[](2);
+        voters[0] = voter1;
+        voters[1] = voter2;
+        Vm.EthGetLogs[] memory minters = new Vm.EthGetLogs[](1);
+        minters[0].topics = new bytes32[](2);
+        minters[0].topics[1] = bytes32(uint256(uint160(minter)));
+        minters[0].transactionHash = genesis;
+        minters[0].data = abi.encode(true);
+        Vm.EthGetLogs[] memory seats = new Vm.EthGetLogs[](2);
+        for (uint256 i; i < 2; ++i) {
+            seats[i].topics = new bytes32[](3);
+            seats[i].topics[2] = bytes32(uint256(uint160(voters[i])));
+            seats[i].transactionHash = genesis;
+        }
+        this.verifyReceipts(genesis, minter, voters, minters, seats);
+        seats[0].transactionHash = keccak256("later admission");
+        vm.expectRevert("Unexpected genesis grant");
+        this.verifyReceipts(genesis, minter, voters, minters, seats);
+        minters[0].data = abi.encode(false);
+        vm.expectRevert("Unexpected minter history");
+        this.verifyReceipts(genesis, minter, voters, minters, seats);
+    }
+
+    function verifyReceipts(
+        bytes32 genesis,
+        address minter,
+        address[] memory voters,
+        Vm.EthGetLogs[] memory minters,
+        Vm.EthGetLogs[] memory seats
+    ) external pure {
+        ProtocolGenesis.verifyReceipts(genesis, minter, voters, minters, seats);
+    }
+
+    function testVotingWitnessesFitAUnanimousClassTally() public {
+        OrgDeployer.DeploymentResult memory result = _deployDefaultOrg(ORG_ID);
+        HybridVoting governor = HybridVoting(result.hybridVoting);
+        HybridVoting.ClassConfig[] memory classes = new HybridVoting.ClassConfig[](1);
+        uint256[] memory seats = new uint256[](1);
+        seats[0] = _roleSubject(ROLE_DEFAULT);
+        classes[0] = HybridVoting.ClassConfig(
+            HybridVoting.ClassStrategy.ERC20_BAL, 100, false, 1, result.participationToken, seats
+        );
+        vm.prank(result.executor);
+        governor.setClasses(classes);
+        address[] memory witnesses = new address[](3);
+        witnesses[0] = orgOwner;
+        witnesses[1] = address(0xB0A2D);
+        witnesses[2] = orgOwner;
+        uint256 maximum = type(uint128).max / 100;
+        _witnessBalance(result.participationToken, witnesses[0], maximum - 1);
+        _witnessBalance(result.participationToken, witnesses[1], 1);
+        governanceFactory.validateElectorate(address(governor), witnesses);
+        _witnessBalance(result.participationToken, witnesses[1], 2);
+        vm.expectRevert(GovernanceFactory.InvalidElectorate.selector);
+        governanceFactory.validateElectorate(address(governor), witnesses);
+
+        classes[0].quadratic = true;
+        vm.prank(result.executor);
+        governor.setClasses(classes);
+        _witnessBalance(result.participationToken, witnesses[0], (maximum - 1) ** 2);
+        _witnessBalance(result.participationToken, witnesses[1], 3); // floor sqrt(3) is one unit
+        governanceFactory.validateElectorate(address(governor), witnesses);
+        _witnessBalance(result.participationToken, witnesses[1], 4);
+        vm.expectRevert(GovernanceFactory.InvalidElectorate.selector);
+        governanceFactory.validateElectorate(address(governor), witnesses);
+    }
+
+    function _witnessBalance(address asset, address voter_, uint256 units) private {
+        vm.mockCall(
+            asset, abi.encodeWithSignature("getPastVotes(address,uint256)", voter_, block.number - 1), abi.encode(units)
+        );
+    }
+
+    function testDeployInitialIssuancePolicy() public {
+        OrgDeployer.DeploymentParams memory params = _defaultParams(ORG_ID);
+        ModulesFactory.ZkEmailConfig memory noInvites;
+        vm.prank(orgOwner);
+        OrgDeployer.DeploymentResult memory r = deployer.deployFullOrgWithIssuanceLimits(
+            params, noInvites, OrgDeployer.IssuancePolicy(25 ether, 3 ether, 2 ether)
+        );
+        (uint256 epochCap, uint256 awardCap, uint256 issued) = ParticipationToken(r.participationToken).issuanceLimits();
+        assertEq(epochCap, 25 ether);
+        assertEq(awardCap, 3 ether);
+        assertEq(issued, 0);
+        assertEq(EducationHub(r.educationHub).creatorRewardCap(), 2 ether);
+    }
+
     function testGenesisSeed_subjectShape() public {
         OrgDeployer.DeploymentResult memory r = _deployDefaultOrg(ORG_ID);
         IMembershipAuthority auth = IMembershipAuthority(r.membershipAuthority);
@@ -369,6 +590,45 @@ contract DeployerTest is Test {
         assertEq(role.imageURI, "https://example.com/executive.png");
     }
 
+    function testGenesisRequiresDistinctEligibleVoters() public {
+        OrgDeployer.DeploymentParams memory params = _defaultParams(ORG_ID);
+        params.hybridQuorum = 2;
+        params.roles[0].distribution.additionalWearers = new address[](0);
+        vm.prank(orgOwner);
+        vm.expectRevert(GovernanceFactory.InvalidElectorate.selector);
+        deployer.deployFullOrg(params);
+    }
+
+    function testGenesisRequiresReachableWeightedThreshold() public {
+        OrgDeployer.DeploymentParams memory params = _defaultParams(ORG_ID);
+        params.hybridThresholdPct = 51;
+        params.hybridClasses = _buildLegacyClasses(50, 50, false, 4 ether);
+        vm.prank(orgOwner);
+        vm.expectRevert(GovernanceFactory.InvalidElectorate.selector);
+        deployer.deployFullOrg(params);
+    }
+
+    function testGenesisOneVoterCanReachConfiguredThresholdWithQuorumDisabled() public {
+        OrgDeployer.DeploymentParams memory params = _defaultParams(ORG_ID);
+        params.roles[0].distribution.additionalWearers = new address[](0);
+        params.hybridClasses = _buildLegacyClasses(50, 50, false, 4 ether);
+        vm.prank(orgOwner);
+        OrgDeployer.DeploymentResult memory result = deployer.deployFullOrg(params);
+        HybridVoting governor = HybridVoting(result.hybridVoting);
+        assertEq(governor.quorum(), 0);
+        assertEq(governor.thresholdPct(), 50);
+        address[] memory witness = new address[](1);
+        witness[0] = orgOwner;
+        governanceFactory.validateElectorate(address(governor), witness);
+
+        vm.prank(result.executor);
+        governor.setConfig(HybridVoting.ConfigKey.QUORUM, abi.encode(uint32(1)));
+        governanceFactory.validateElectorate(address(governor), witness);
+        witness[0] = voter1;
+        vm.expectRevert(GovernanceFactory.InvalidElectorate.selector);
+        governanceFactory.validateElectorate(address(governor), witness);
+    }
+
     function testDeploy_supportsMetadataOnMaximumRoleCount() public {
         OrgDeployer.DeploymentParams memory params = _defaultParams(ORG_ID);
         params.roles = new RoleConfigStructs.RoleConfig[](16);
@@ -379,6 +639,11 @@ contract DeployerTest is Test {
         }
         params.groups = new RoleConfigStructs.GroupConfig[](0);
         params.roleAssignments = _emptyRoleAssignments();
+        params.roleAssignments.hybridProposalCreatorRolesBitmap = 1;
+        params.roles[0].canVote = true;
+        params.roles[0].distribution.mintToDeployer = true;
+        params.roles[0].distribution.additionalWearers = new address[](1);
+        params.roles[0].distribution.additionalWearers[0] = voter1;
         params.metadataAdminRoleIndex = type(uint256).max;
 
         vm.prank(orgOwner);
@@ -400,6 +665,11 @@ contract DeployerTest is Test {
         }
         params.groups = new RoleConfigStructs.GroupConfig[](0);
         params.roleAssignments = _emptyRoleAssignments();
+        params.roleAssignments.hybridProposalCreatorRolesBitmap = 1;
+        params.roles[0].canVote = true;
+        params.roles[0].distribution.mintToDeployer = true;
+        params.roles[0].distribution.additionalWearers = new address[](1);
+        params.roles[0].distribution.additionalWearers[0] = voter1;
         params.metadataAdminRoleIndex = type(uint256).max;
 
         vm.prank(orgOwner);
@@ -530,6 +800,23 @@ contract DeployerTest is Test {
         vm.prank(voter2);
         vm.expectRevert(VotingErrors.Unauthorized.selector);
         hv.vote(0, idxs, weights);
+    }
+
+    function testCutoverPassesAtomicPinAndBindingContinuityBallot() public {
+        OrgDeployer.DeploymentResult memory r = _deployDefaultOrg(ORG_ID);
+        address reviewed = address(new HybridVoting());
+        vm.setEnv("CUTOVER_GOVERNOR", vm.toString(r.hybridVoting));
+        vm.setEnv("CUTOVER_CREATOR", vm.toString(orgOwner));
+        vm.setEnv("CUTOVER_WITNESSES", string.concat(vm.toString(orgOwner), ",", vm.toString(address(0xB0A2D))));
+        vm.setEnv("CUTOVER_IMPL", vm.toString(reviewed));
+        vm.setEnv("CUTOVER_IMPL_HASH", vm.toString(reviewed.codehash));
+        vm.setEnv("CUTOVER_FACTORY", vm.toString(address(governanceFactory)));
+        vm.setEnv("CUTOVER_FACTORY_HASH", vm.toString(address(governanceFactory).codehash));
+        vm.setEnv("CUTOVER_AUTHORITY", vm.toString(r.membershipAuthority));
+        vm.setEnv("CUTOVER_CLASSES", "0x");
+        bytes memory proposal = new RehearseVotingCutover().run();
+        assertEq(bytes4(proposal), HybridVoting.createProposal.selector);
+        assertEq(HybridVoting(r.hybridVoting).proposalsCount(), 2);
     }
 
     function testPaymaster_registeredAgainstAdminSubject() public {
@@ -803,6 +1090,22 @@ contract DeployerTest is Test {
         assertEq(present, expected, "perm row presence");
     }
 
+    function testStaticBootstrapPinsAllAuthorityBearingModules() public {
+        OrgDeployer.DeploymentParams memory params = _defaultParams(ORG_ID);
+        params.autoUpgrade = false;
+        vm.prank(orgOwner);
+        OrgDeployer.DeploymentResult memory result = deployer.deployFullOrg(params);
+        bytes32[3] memory types =
+            [ModuleTypes.EXECUTOR_ID, ModuleTypes.HYBRID_VOTING_ID, ModuleTypes.MEMBERSHIP_AUTHORITY_ID];
+        for (uint256 i; i < types.length; ++i) {
+            SwitchableBeacon beacon =
+                SwitchableBeacon(orgRegistry.getContractBeacon(keccak256(abi.encodePacked(ORG_ID, types[i]))));
+            assertEq(uint256(beacon.mode()), uint256(SwitchableBeacon.Mode.Static));
+            assertEq(beacon.owner(), result.executor);
+            assertGt(beacon.implementation().code.length, 0);
+        }
+    }
+
     function _deployDefaultOrg(bytes32 orgId) internal returns (OrgDeployer.DeploymentResult memory) {
         vm.prank(orgOwner);
         return deployer.deployFullOrg(_defaultParams(orgId));
@@ -836,6 +1139,8 @@ contract DeployerTest is Test {
         RoleConfigStructs.RoleConfig[] memory roles = new RoleConfigStructs.RoleConfig[](2);
         roles[0] = _role("DEFAULT", true, true, 0);
         roles[0].distribution.mintToDeployer = true;
+        roles[0].distribution.additionalWearers = new address[](1);
+        roles[0].distribution.additionalWearers[0] = address(0xB0A2D);
         roles[1] = _role("EXECUTIVE", true, false, 5);
         roles[1].distribution.mintToDeployer = true;
 
@@ -857,7 +1162,7 @@ contract DeployerTest is Test {
             autoUpgrade: true,
             hybridThresholdPct: 50,
             ddThresholdPct: 50,
-            hybridClasses: _buildLegacyClasses(50, 50, false, 4 ether),
+            hybridClasses: _buildLegacyClasses(60, 40, false, 4 ether),
             ddInitialTargets: new address[](0),
             roles: roles,
             groups: groups,

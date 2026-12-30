@@ -4,7 +4,10 @@ pragma solidity ^0.8.20;
 /* ──────────────────  OpenZeppelin v5.3 Upgradeables  ────────────────── */
 import {Initializable} from "@openzeppelin-contracts-upgradeable/contracts/proxy/utils/Initializable.sol";
 
-import {IExecutor} from "./Executor.sol";
+import {Bytes} from "@openzeppelin/contracts/utils/Bytes.sol";
+import {ProtocolTimelock} from "./ProtocolTimelock.sol";
+import {BallotPolicy} from "./libs/BallotPolicy.sol";
+import {IExecutor, Executor} from "./Executor.sol";
 import {IHats} from "lib/hats-protocol/src/Interfaces/IHats.sol";
 import {VotingMath} from "./libs/VotingMath.sol";
 import {VotingErrors} from "./libs/VotingErrors.sol";
@@ -199,7 +202,34 @@ contract DirectDemocracyVoting is Initializable {
     }
 
     function pause() external onlyExecutor {
+        BallotPolicy.layout().resumeAt = uint64(block.timestamp) + BallotPolicy.MAX_PAUSE;
         _pause();
+    }
+
+    function recoverExpiredPause() external {
+        if (_layout()._paused && BallotPolicy.recoverPause()) _unpause();
+    }
+
+    function proposalPolicy(uint256 id) external view exists(id) returns (BallotPolicy.Snapshot memory) {
+        return BallotPolicy.layout().snapshots[id];
+    }
+
+    /// @notice Set timing for future binding proposals. The governor's existing duration bounds still apply.
+    /// @dev A zero delay allows execution as soon as voting closes. A zero window disables expiry.
+    function setBindingTiming(uint32 minimumVoteMinutes, uint32 reviewDelaySeconds, uint32 executionWindowSeconds)
+        external
+        onlyExecutor
+    {
+        BallotPolicy.setTiming(minimumVoteMinutes, reviewDelaySeconds, executionWindowSeconds, MAX_DURATION_MIN);
+    }
+
+    /// @notice Organization-configured timing. Zero minimum means the governor's existing voting floor applies.
+    function bindingTiming()
+        external
+        view
+        returns (uint32 minimumVoteMinutes, uint32 reviewDelaySeconds, uint32 executionWindowSeconds)
+    {
+        return BallotPolicy.timing();
     }
 
     function unpause() external onlyExecutor {
@@ -272,6 +302,45 @@ contract DirectDemocracyVoting is Initializable {
         }
     }
 
+    /// @dev Check writes hidden inside the standard Executor and controller envelopes at creation
+    /// and again before dispatch. Unrecognized ABIs retain the explicit trust placed in their target.
+    function _checkActionTarget(Layout storage l, address target, bytes memory data, uint256 depth) private view {
+        if (!l.allowedTarget[target] || depth > MAX_CALLS) revert VotingErrors.TargetNotAllowed();
+        bytes4 selector = bytes4(data);
+        if (target == address(l.executor)) {
+            if (selector == Executor.assertState.selector) {
+                (address readTarget,,) = abi.decode(Bytes.slice(data, 4), (address, bytes, bytes32));
+                if (!l.allowedTarget[readTarget]) revert VotingErrors.TargetNotAllowed();
+                return;
+            }
+            if (selector == Executor.checkedCall.selector || selector == Executor.callWithPostcondition.selector) {
+                // These wrappers have the same initial address and dynamic write calldata.
+                (address inner, bytes memory writeData) = abi.decode(Bytes.slice(data, 4), (address, bytes));
+                _checkActionTarget(l, inner, writeData, depth + 1);
+                return;
+            }
+        }
+        if (selector == ProtocolTimelock.schedule.selector || selector == ProtocolTimelock.execute.selector) {
+            (address inner,, bytes memory payload) = abi.decode(Bytes.slice(data, 4), (address, uint256, bytes));
+            _checkActionTarget(l, inner, payload, depth + 1);
+        } else if (
+            selector == ProtocolTimelock.scheduleBatch.selector || selector == ProtocolTimelock.executeBatch.selector
+        ) {
+            (address[] memory targets, uint256[] memory values, bytes[] memory payloads) =
+                abi.decode(Bytes.slice(data, 4), (address[], uint256[], bytes[]));
+            if (targets.length > MAX_CALLS || targets.length != values.length || targets.length != payloads.length) {
+                revert VotingErrors.LengthMismatch();
+            }
+            for (uint256 i; i < targets.length; ++i) {
+                _checkActionTarget(l, targets[i], payloads[i], depth + 1);
+            }
+        } else if (selector == ProtocolTimelock.callChecked.selector) {
+            ProtocolTimelock.CheckedCall memory action =
+                abi.decode(Bytes.slice(data, 4), (ProtocolTimelock.CheckedCall));
+            _checkActionTarget(l, action.target, action.data, depth + 1);
+        }
+    }
+
     function _validateTargets(IExecutor.Call[] calldata batch, Layout storage l) internal view {
         uint256 batchLen = batch.length;
         if (batchLen > MAX_CALLS) revert VotingErrors.TooManyCalls();
@@ -279,7 +348,7 @@ contract DirectDemocracyVoting is Initializable {
             // No self-target guard: changing DDV's own onlyExecutor config via a proposal is the
             // intended governance path. Self-targeting still requires the org to explicitly
             // allow-list address(this) below, so it stays an opt-in, deliberate action.
-            if (!l.allowedTarget[batch[j].target]) revert VotingErrors.TargetNotAllowed();
+            _checkActionTarget(l, batch[j].target, batch[j].data, 0);
             unchecked {
                 ++j;
             }
@@ -324,6 +393,19 @@ contract DirectDemocracyVoting is Initializable {
         // Anchor the authority-path activation gate to creation time (§4 anti-packing). Behaviour-
         // the Proposal struct is left untouched to preserve historical storage.
         l.proposalCreatedAt[id] = uint64(block.timestamp);
+        BallotPolicy.snapshot(
+            id,
+            l.thresholdPct,
+            l.quorum,
+            address(l.executor),
+            l.membershipAuthority,
+            isExecuting,
+            p.restricted,
+            minutesDuration,
+            numOptions,
+            isExecuting ? batches[numOptions - 1].length : 0,
+            endTs
+        );
 
         for (uint256 i; i < numOptions;) {
             p.options.push(PollOption(0));
@@ -387,9 +469,8 @@ contract DirectDemocracyVoting is Initializable {
     /// @dev Retains the original createProposal selector alongside per-proposal overrides:
     ///      - `quorumOverride` is only allowed on RESTRICTED polls (`hatIds.length > 0`); an
     ///        unrestricted proposal MUST pass 0 or it reverts (InvalidQuorum).
-    ///      - Executable proposals (any non-empty batch) can only RAISE quorum: the effective
-    ///        quorum is `max(globalQuorum, override)` — a captured micro-electorate cannot lower
-    ///        the bar and push through an arbitrary Executor batch.
+    ///      - Executable proposals require an unrestricted electorate and an empty final reject
+    ///        option. Their threshold and quorum are snapshotted from the organization's configuration.
     ///      - Non-executable signal polls may LOWER quorum: effective quorum = override.
     ///      The override is stored in a side mapping keyed by proposalId and read at winner calc.
     function createProposalV2(
@@ -436,9 +517,13 @@ contract DirectDemocracyVoting is Initializable {
         // createdAt == 0 is the pre-authority sentinel (legacy proposal that predates the anchor):
         // enforce membership only, not the activation gate — see VotingMath.activationOk (C5/C8/C9).
         uint64 createdAt = l.proposalCreatedAt[id];
-        if (_msgSender() != address(l.executor)) {
+        BallotPolicy.Snapshot storage policy = BallotPolicy.layout().snapshots[id];
+        BallotPolicy.checkElectorate(policy, address(l.executor), a);
+        if (policy.binding || _msgSender() != address(l.executor)) {
             bool canVote = VotingMath.activationOk(
-                IMembershipAuthority(a).activeMemberSince(_msgSender(), AccessV2PermKeys.DD_VOTE, bytes32(0)), createdAt
+                IMembershipAuthority(a).activeMemberSince(_msgSender(), AccessV2PermKeys.DD_VOTE, bytes32(0)),
+                createdAt,
+                policy.binding
             );
             if (!canVote) revert VotingErrors.Unauthorized();
         }
@@ -498,6 +583,8 @@ contract DirectDemocracyVoting is Initializable {
         Proposal storage prop = l._proposals[id];
         if (prop.executed) revert VotingErrors.AlreadyExecuted();
 
+        BallotPolicy.Snapshot storage policy = BallotPolicy.layout().snapshots[id];
+        BallotPolicy.checkElectorate(policy, address(l.executor), l.membershipAuthority);
         (winner, valid) = _calcWinner(id);
         IExecutor.Call[] storage batch = prop.batches[winner];
 
@@ -508,11 +595,12 @@ contract DirectDemocracyVoting is Initializable {
         // execution leaves `executed == false` so the finalize can be re-attempted once the
         // revert cause is fixed. The `nonReentrant` modifier (not `executed`) guards reentrancy.
         if (valid && batch.length > 0) {
+            BallotPolicy.checkExecution(policy);
             uint256 len = batch.length;
             for (uint256 i; i < len;) {
                 // No self-target guard (see _validateTargets) — self-amendment is intended and
                 // still gated by the allowedTarget allow-list below.
-                if (!l.allowedTarget[batch[i].target]) revert VotingErrors.TargetNotAllowed();
+                _checkActionTarget(l, batch[i].target, batch[i].data, 0);
                 unchecked {
                     ++i;
                 }
@@ -537,13 +625,15 @@ contract DirectDemocracyVoting is Initializable {
     ///      - override set + executable (any non-empty batch) → max(global, override) (raise-only).
     ///      - override set + non-executable poll → override (may lower for small-group signals).
     function _effectiveQuorum(Layout storage l, Proposal storage p, uint256 id) internal view returns (uint32) {
+        BallotPolicy.Snapshot storage policy = BallotPolicy.layout().snapshots[id];
+        uint32 baseline = policy.threshold == 0 ? l.quorum : policy.quorum;
         uint32 ov = l.proposalQuorumOverride[id];
-        if (ov == 0) return l.quorum;
+        if (ov == 0) return baseline;
         uint256 n = p.batches.length;
         for (uint256 i; i < n;) {
             if (p.batches[i].length > 0) {
                 // executable: override can only raise the bar
-                return ov > l.quorum ? ov : l.quorum;
+                return ov > baseline ? ov : baseline;
             }
             unchecked {
                 ++i;
@@ -574,11 +664,13 @@ contract DirectDemocracyVoting is Initializable {
             }
         }
 
-        // Use VotingMath to pick winner with strict majority requirement
+        // The winning option must meet the configured support threshold and strictly lead the runner-up.
         (win, ok,,) = VotingMath.pickWinnerMajority(
             optionScores,
             p.totalWeight,
-            l.thresholdPct,
+            BallotPolicy.layout().snapshots[id].threshold == 0
+                ? l.thresholdPct
+                : BallotPolicy.layout().snapshots[id].threshold,
             true // requireStrictMajority
         );
     }

@@ -4,6 +4,12 @@ This directory contains deployment scripts for the POA (Perpetual Organization A
 
 Wave G is complete on Gnosis and Arbitrum. See [the release record](accessv2/WAVE-G.md) for versions and verification. The fresh-chain instructions below are not an upgrade procedure; do not rerun completed migration or Wave G ceremonies.
 
+Use the [per-chain Forge commands](upgrades/PROTOCOL-SECURITY-UPGRADE.md#full-protocol-release) to rehearse the protocol security upgrade, including HybridVoting v15, DirectDemocracyVoting v15, Executor v7 and their companion contracts. The separate [release checker](upgrades/LIVE-UPGRADE-REHEARSAL.md) also reconciles cross-chain messages, the Base relay, funding and target custody.
+
+For a deployment that will control external protocols, follow the [protocol governance handoff and release procedure](deploy/PROTOCOL-HANDOFF.md).
+
+For the Decentral Park recovery votes on Gnosis, use the [DCP operator commands and voting schedule](upgrades/DECENTRAL-PARK-RECOVERY.md).
+
 ## 🏗️ Architecture Overview
 
 The deployment system consists of two main scripts:

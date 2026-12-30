@@ -2,6 +2,12 @@
 pragma solidity ^0.8.20;
 
 import "forge-std/Test.sol";
+import {PrepareReviewedRelease} from "../script/plumbing/CrossChainUpgrade.s.sol";
+import {ReviewedRelease} from "../script/helpers/ReviewedRelease.sol";
+import {ProtocolCustody} from "../script/helpers/ProtocolCustody.sol";
+import {ProtocolTimelock} from "../src/ProtocolTimelock.sol";
+import {ReviewedHubFixture} from "./mocks/ReviewedHubFixture.sol";
+import {RemoteCommand} from "../src/crosschain/RemoteCommand.sol";
 import "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
 import "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
 import {PoaManager} from "../src/PoaManager.sol";
@@ -33,7 +39,7 @@ contract PoaManagerHubTest is Test {
     ImplementationRegistry reg;
     PoaManager pm;
     MockMailbox mailbox;
-    PoaManagerHub hub;
+    ReviewedHubFixture hub;
     NoopRecipient noopSatellite;
 
     HubDummyImplV1 implV1;
@@ -56,7 +62,7 @@ contract PoaManagerHubTest is Test {
         mailbox = new MockMailbox(1);
 
         // Deploy Hub
-        hub = new PoaManagerHub(address(pm), address(mailbox));
+        hub = new ReviewedHubFixture(address(pm), address(mailbox));
 
         // Transfer PM ownership to hub
         pm.transferOwnership(address(hub));
@@ -73,11 +79,101 @@ contract PoaManagerHubTest is Test {
     //  1. upgradeBeaconCrossChain upgrades local AND dispatches
     // ══════════════════════════════════════════════════════════
 
+    function testTimelockedReleaseCompletesFromPublicExecutor() public {
+        hub.registerSatellite(42, address(noopSatellite));
+        hub.addContractType("Widget", address(implV1));
+        ProtocolTimelock controller = new ProtocolTimelock(address(this), makeAddr("guardian"), 2 days);
+        hub.transferOwnership(address(controller));
+        bytes memory accept = ProtocolCustody.ownershipAcceptance(hub, address(controller));
+        controller.schedule(address(controller), 0, accept, 0, 0, 2 days);
+        vm.warp(block.timestamp + 2 days);
+        controller.execute(address(controller), 0, accept, 0, 0);
+
+        RemoteCommand.Action memory change;
+        change.kind = 1;
+        change.typeName = "Widget";
+        change.target = address(implV2);
+        change.previousImplementation = address(implV1);
+        change.version = "v2";
+        RemoteCommand.Release memory release = hub.fixtureRelease(change, 0);
+        bytes memory checked = ReviewedRelease.wrapped(hub, abi.encodeCall(hub.executeReviewed, (release)));
+        controller.schedule(address(controller), 0, checked, 0, 0, 2 days);
+        vm.warp(block.timestamp + 2 days);
+        vm.prank(makeAddr("relayer"));
+        controller.execute(address(controller), 0, checked, 0, 0);
+        assertEq(pm.getCurrentImplementationById(keccak256("Widget")), address(implV2));
+        assertEq(mailbox.dispatchedCount(), 1);
+    }
+
+    function testLegacySubmissionExecutesPreparedMultiDestinationFees() public {
+        hub.registerSatellite(42, address(noopSatellite));
+        hub.registerSatellite(43, address(noopSatellite));
+        hub.addContractType("Widget", address(implV1));
+        ProtocolTimelock controller = new ProtocolTimelock(address(this), makeAddr("guardian"), 2 days);
+        hub.transferOwnership(address(controller));
+        bytes memory accept = ProtocolCustody.ownershipAcceptance(hub, address(controller));
+        controller.schedule(address(controller), 0, accept, 0, 0, 2 days);
+        vm.warp(vm.getBlockTimestamp() + 2 days);
+        controller.execute(address(controller), 0, accept, 0, 0);
+
+        RemoteCommand.Action memory change;
+        change.kind = 1;
+        change.typeName = "Widget";
+        change.target = address(implV2);
+        change.previousImplementation = address(implV1);
+        change.version = "v2";
+        RemoteCommand.Release memory release = hub.fixtureRelease(change, 0);
+        release.destinations[0].fee = 0.002 ether;
+        release.destinations[1].fee = 0.007 ether;
+        string memory encoded = vm.toString(abi.encode(release));
+        vm.setEnv("REVIEWED_RELEASE", encoded);
+        vm.setEnv("RELEASE_SALT", vm.toString(keccak256("reviewed release")));
+        bytes32 manifestKey =
+            keccak256(abi.encode(block.chainid, address(hub), uint8(1), "Widget", address(implV2), "v2", bytes("")));
+        vm.setEnv(string.concat("REVIEWED_RELEASE_", vm.toString(manifestKey)), encoded);
+
+        PrepareReviewedRelease builder = new PrepareReviewedRelease();
+        vm.setEnv("EXPECTED_GOVERNANCE_EXECUTION_AT", vm.toString(vm.getBlockTimestamp() - 1));
+        vm.expectRevert("Release deadline too early");
+        builder.run();
+        vm.setEnv("EXPECTED_GOVERNANCE_EXECUTION_AT", vm.toString(vm.getBlockTimestamp()));
+        (address timelock, bytes memory schedule,, uint256 value) = builder.run();
+        assertEq(timelock, address(controller));
+        assertEq(value, 0.009 ether);
+        (bool ok,) = timelock.call(schedule);
+        assertTrue(ok);
+        vm.warp(vm.getBlockTimestamp() + 2 days);
+        vm.expectCall(address(mailbox), 0.002 ether, abi.encodeWithSelector(MockMailbox.dispatch.selector, uint32(42)));
+        vm.expectCall(address(mailbox), 0.007 ether, abi.encodeWithSelector(MockMailbox.dispatch.selector, uint32(43)));
+        ReviewedRelease.upgrade(hub, "Widget", address(implV2), "v2");
+        assertEq(address(mailbox).balance, value);
+        assertEq(mailbox.dispatchedCount(), 2);
+        assertEq(pm.getCurrentImplementationById(keccak256("Widget")), address(implV2));
+    }
+
+    function testSchedulingChecksBridgeDeliveryWindow() public {
+        ProtocolTimelock controller = new ProtocolTimelock(address(this), makeAddr("guardian"), 2 days);
+        RemoteCommand.Release memory release;
+        release.validUntil = uint64(block.timestamp + 2 days);
+        bytes memory checked = ReviewedRelease.wrapped(hub, abi.encodeCall(hub.executeReviewed, (release)));
+        vm.expectRevert(ProtocolTimelock.ExpiredOperation.selector);
+        controller.schedule(address(controller), 0, checked, 0, 0, 2 days);
+    }
+
+    function testUncommittedLegacyDispatchIsDisabled() public {
+        vm.expectRevert(PoaManagerHub.ReviewedReleaseRequired.selector);
+        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        vm.expectRevert(PoaManagerHub.ReviewedReleaseRequired.selector);
+        hub.addContractTypeCrossChain("Widget", address(implV2));
+        vm.expectRevert(PoaManagerHub.ReviewedReleaseRequired.selector);
+        hub.adminCallCrossChain(address(pm), "");
+    }
+
     function testUpgradeBeaconCrossChainUpgradesLocalAndDispatches() public {
         hub.addContractType("Widget", address(implV1));
         hub.registerSatellite(42, address(noopSatellite));
 
-        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade("Widget", address(implV2), "v2");
 
         // Local beacon upgraded
         bytes32 typeId = keccak256(bytes("Widget"));
@@ -91,12 +187,14 @@ contract PoaManagerHubTest is Test {
         assertEq(destDomain, 42);
         assertEq(recipient, bytes32(uint256(uint160(address(noopSatellite)))));
 
-        (uint8 msgType, string memory typeName, address newImpl, string memory ver) =
-            abi.decode(body, (uint8, string, address, string));
-        assertEq(msgType, 0x01);
-        assertEq(typeName, "Widget");
-        assertEq(newImpl, address(implV2));
-        assertEq(ver, "v2");
+        (uint8 format, RemoteCommand.Envelope memory env) = abi.decode(body, (uint8, RemoteCommand.Envelope));
+        assertEq(format, RemoteCommand.VERSION);
+        assertEq(env.action.kind, 1);
+        assertEq(env.action.typeName, "Widget");
+        assertEq(env.action.target, address(implV2));
+        assertEq(env.action.runtimeHash, address(implV2).codehash);
+        assertEq(env.action.previousImplementation, address(implV1));
+        assertEq(env.action.version, "v2");
     }
 
     // ══════════════════════════════════════════════════════════
@@ -146,7 +244,7 @@ contract PoaManagerHubTest is Test {
         hub.setPaused(true);
 
         vm.expectRevert(PoaManagerHub.IsPaused.selector);
-        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade("Widget", address(implV2), "v2");
     }
 
     // ══════════════════════════════════════════════════════════
@@ -172,7 +270,7 @@ contract PoaManagerHubTest is Test {
 
         vm.prank(nonOwner);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, nonOwner));
-        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade("Widget", address(implV2), "v2");
 
         vm.prank(nonOwner);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, nonOwner));
@@ -210,7 +308,7 @@ contract PoaManagerHubTest is Test {
         hub.registerSatellite(99, address(noopSatellite2));
         hub.removeSatellite(1); // deactivate domain 99
 
-        hub.addContractTypeCrossChain("Widget", address(implV1));
+        hub.fixtureAdd("Widget", address(implV1));
 
         bytes32 typeId = keccak256(bytes("Widget"));
         assertEq(pm.getCurrentImplementationById(typeId), address(implV1));
@@ -221,10 +319,10 @@ contract PoaManagerHubTest is Test {
         (uint32 destDomain,, bytes memory body) = mailbox.dispatched(0);
         assertEq(destDomain, 42);
 
-        (uint8 msgType, string memory typeName, address sentImpl) = abi.decode(body, (uint8, string, address));
-        assertEq(msgType, 0x02);
-        assertEq(typeName, "Widget");
-        assertEq(sentImpl, address(implV1));
+        (, RemoteCommand.Envelope memory env) = abi.decode(body, (uint8, RemoteCommand.Envelope));
+        assertEq(env.action.kind, 2);
+        assertEq(env.action.typeName, "Widget");
+        assertEq(env.action.target, address(implV1));
     }
 
     // ══════════════════════════════════════════════════════════
@@ -293,7 +391,7 @@ contract PoaManagerHubTest is Test {
     function testNonOwnerCannotAddContractTypeCrossChain() public {
         vm.prank(nonOwner);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, nonOwner));
-        hub.addContractTypeCrossChain("Widget", address(implV1));
+        hub.fixtureAdd("Widget", address(implV1));
     }
 
     // ══════════════════════════════════════════════════════════
@@ -315,7 +413,7 @@ contract PoaManagerHubTest is Test {
         hub.setPaused(true);
 
         vm.expectRevert(PoaManagerHub.IsPaused.selector);
-        hub.addContractTypeCrossChain("Widget", address(implV1));
+        hub.fixtureAdd("Widget", address(implV1));
     }
 
     // ══════════════════════════════════════════════════════════
@@ -330,7 +428,7 @@ contract PoaManagerHubTest is Test {
         hub.registerSatellite(30, address(noop3));
 
         hub.addContractType("Widget", address(implV1));
-        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade("Widget", address(implV2), "v2");
 
         assertEq(mailbox.dispatchedCount(), 3, "All 3 active satellites should receive dispatch");
 
@@ -350,7 +448,7 @@ contract PoaManagerHubTest is Test {
         hub.addContractType("Widget", address(implV1));
 
         vm.expectRevert(PoaManagerHub.NoActiveSatellites.selector);
-        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade("Widget", address(implV2), "v2");
     }
 
     // ══════════════════════════════════════════════════════════
@@ -381,13 +479,13 @@ contract PoaManagerHubTest is Test {
         assertTrue(hub.paused());
 
         vm.expectRevert(PoaManagerHub.IsPaused.selector);
-        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade("Widget", address(implV2), "v2");
 
         hub.setPaused(false);
         assertFalse(hub.paused());
 
         // Should work again after unpause
-        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade("Widget", address(implV2), "v2");
         bytes32 typeId = keccak256(bytes("Widget"));
         assertEq(pm.getCurrentImplementationById(typeId), address(implV2));
     }
@@ -404,7 +502,7 @@ contract PoaManagerHubTest is Test {
 
         vm.expectEmit(true, false, false, true);
         emit PoaManagerHub.CrossChainUpgradeDispatched(typeId, address(implV2), "v2");
-        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade("Widget", address(implV2), "v2");
     }
 
     // ══════════════════════════════════════════════════════════
@@ -513,7 +611,7 @@ contract PoaManagerHubTest is Test {
         assertEq(hub.satelliteCount(), 2, "Should have 2 entries (1 inactive + 1 active)");
 
         hub.addContractType("Widget", address(implV1));
-        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade("Widget", address(implV2), "v2");
         assertEq(mailbox.dispatchedCount(), 1, "Only the active re-registered entry should dispatch");
     }
 
@@ -530,7 +628,7 @@ contract PoaManagerHubTest is Test {
         hub.addContractType("Widget", address(implV1));
 
         uint256 balanceBefore = address(this).balance;
-        hub.upgradeBeaconCrossChain{value: 10}("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade{value: 10}("Widget", address(implV2), "v2");
         uint256 balanceAfter = address(this).balance;
 
         // 10 / 3 = 3 per satellite, 1 remainder refunded
@@ -549,7 +647,7 @@ contract PoaManagerHubTest is Test {
         hub.registerSatellite(30, address(noop3));
 
         uint256 balanceBefore = address(this).balance;
-        hub.addContractTypeCrossChain{value: 10}("Widget", address(implV1));
+        hub.fixtureAdd{value: 10}("Widget", address(implV1));
         uint256 balanceAfter = address(this).balance;
 
         assertEq(balanceBefore - balanceAfter, 9, "Should spend 9 wei, refund 1");
@@ -575,7 +673,7 @@ contract PoaManagerHubTest is Test {
         hub.addContractType("Widget", address(implV1));
 
         vm.expectRevert(PoaManagerHub.NoActiveSatellites.selector);
-        hub.upgradeBeaconCrossChain{value: 1}("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade{value: 1}("Widget", address(implV2), "v2");
     }
 
     // ══════════════════════════════════════════════════════════
@@ -588,7 +686,7 @@ contract PoaManagerHubTest is Test {
         hub.addContractType("Widget", address(implV1));
 
         vm.expectRevert(PoaManagerHub.NoActiveSatellites.selector);
-        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade("Widget", address(implV2), "v2");
     }
 
     // ══════════════════════════════════════════════════════════
@@ -605,7 +703,7 @@ contract PoaManagerHubTest is Test {
         hub.addContractType("Widget", address(implV1));
 
         vm.expectRevert(PoaManagerHub.NoActiveSatellites.selector);
-        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade("Widget", address(implV2), "v2");
     }
 
     // ══════════════════════════════════════════════════════════
@@ -618,7 +716,7 @@ contract PoaManagerHubTest is Test {
         hub.registerSatellite(42, address(noopSatellite)); // re-register as new entry
 
         hub.addContractType("Widget", address(implV1));
-        hub.upgradeBeaconCrossChain("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade("Widget", address(implV2), "v2");
 
         // Only index 1 is active, index 0 is inactive
         assertEq(mailbox.dispatchedCount(), 1, "Only the re-registered entry should dispatch");
@@ -630,7 +728,7 @@ contract PoaManagerHubTest is Test {
 
     function testHubUpgradeUnknownTypeReverts() public {
         vm.expectRevert(PoaManager.TypeUnknown.selector);
-        hub.upgradeBeaconCrossChain("NonExistent", address(implV2), "v2");
+        hub.fixtureUpgrade("NonExistent", address(implV2), "v2");
     }
 
     // ══════════════════════════════════════════════════════════
@@ -698,7 +796,7 @@ contract PoaManagerHubTest is Test {
         vm.deal(address(hub), 5 ether);
 
         uint256 callerBefore = address(this).balance;
-        hub.upgradeBeaconCrossChain{value: 10}("Widget", address(implV2), "v2");
+        hub.fixtureUpgrade{value: 10}("Widget", address(implV2), "v2");
         uint256 callerAfter = address(this).balance;
 
         // Caller should only get back the 1 wei remainder (10 % 3 = 1), not the 5 ether
@@ -731,7 +829,7 @@ contract PoaManagerHubTest is Test {
         MockAdminTargetHub target = new MockAdminTargetHub(address(pm));
         hub.registerSatellite(42, address(noopSatellite));
 
-        hub.adminCallCrossChain(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 123));
+        hub.fixtureAdmin(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 123));
 
         // Local target state changed
         assertEq(target.value(), 123, "Local target should be updated");
@@ -748,14 +846,14 @@ contract PoaManagerHubTest is Test {
         hub.registerSatellite(42, address(noopSatellite));
 
         bytes memory data = abi.encodeWithSignature("setValueOnlyPM(uint256)", 55);
-        hub.adminCallCrossChain(address(target), data);
+        hub.fixtureAdmin(address(target), data);
 
         (,, bytes memory body) = mailbox.dispatched(0);
-        (uint8 msgType, address decodedTarget, bytes memory decodedData) = abi.decode(body, (uint8, address, bytes));
-
-        assertEq(msgType, 0x03, "Message type should be MSG_ADMIN_CALL");
-        assertEq(decodedTarget, address(target), "Target should match");
-        assertEq(keccak256(decodedData), keccak256(data), "Data should match");
+        (, RemoteCommand.Envelope memory env) = abi.decode(body, (uint8, RemoteCommand.Envelope));
+        assertEq(env.action.kind, 3);
+        assertEq(env.action.target, address(target));
+        assertEq(env.action.data, data);
+        assertEq(env.action.returnHash, keccak256(""));
     }
 
     // ══════════════════════════════════════════════════════════
@@ -770,7 +868,7 @@ contract PoaManagerHubTest is Test {
         hub.registerSatellite(20, address(noop2));
         hub.registerSatellite(30, address(noop3));
 
-        hub.adminCallCrossChain(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 7));
+        hub.fixtureAdmin(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 7));
 
         assertEq(mailbox.dispatchedCount(), 3, "All 3 active satellites should receive dispatch");
     }
@@ -788,7 +886,7 @@ contract PoaManagerHubTest is Test {
         hub.registerSatellite(30, address(noop3));
 
         uint256 balanceBefore = address(this).balance;
-        hub.adminCallCrossChain{value: 10}(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 1));
+        hub.fixtureAdmin{value: 10}(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 1));
         uint256 balanceAfter = address(this).balance;
 
         // 10 / 3 = 3 per satellite, 1 remainder refunded
@@ -805,7 +903,7 @@ contract PoaManagerHubTest is Test {
         hub.setPaused(true);
 
         vm.expectRevert(PoaManagerHub.IsPaused.selector);
-        hub.adminCallCrossChain(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 1));
+        hub.fixtureAdmin(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 1));
     }
 
     // ══════════════════════════════════════════════════════════
@@ -817,7 +915,7 @@ contract PoaManagerHubTest is Test {
 
         vm.prank(nonOwner);
         vm.expectRevert(abi.encodeWithSelector(Ownable.OwnableUnauthorizedAccount.selector, nonOwner));
-        hub.adminCallCrossChain(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 1));
+        hub.fixtureAdmin(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 1));
     }
 
     // ══════════════════════════════════════════════════════════
@@ -828,7 +926,7 @@ contract PoaManagerHubTest is Test {
         MockAdminTargetHub target = new MockAdminTargetHub(address(pm));
 
         vm.expectRevert(PoaManagerHub.NoActiveSatellites.selector);
-        hub.adminCallCrossChain(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 42));
+        hub.fixtureAdmin(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 42));
     }
 
     // ══════════════════════════════════════════════════════════
@@ -843,7 +941,7 @@ contract PoaManagerHubTest is Test {
 
         vm.expectEmit(true, false, false, true);
         emit PoaManagerHub.CrossChainAdminCallDispatched(address(target), data);
-        hub.adminCallCrossChain(address(target), data);
+        hub.fixtureAdmin(address(target), data);
     }
 
     // ══════════════════════════════════════════════════════════
@@ -855,7 +953,7 @@ contract PoaManagerHubTest is Test {
         hub.registerSatellite(42, address(noopSatellite));
 
         vm.expectRevert("always reverts");
-        hub.adminCallCrossChain(address(revertTarget), abi.encodeWithSignature("doRevert()"));
+        hub.fixtureAdmin(address(revertTarget), abi.encodeWithSignature("doRevert()"));
 
         // No dispatch should have occurred since local call reverted first
         assertEq(mailbox.dispatchedCount(), 0, "No dispatches when local call reverts");
@@ -869,7 +967,7 @@ contract PoaManagerHubTest is Test {
         MockAdminTargetHub target = new MockAdminTargetHub(address(pm));
 
         vm.expectRevert(PoaManagerHub.NoActiveSatellites.selector);
-        hub.adminCallCrossChain{value: 1 ether}(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 1));
+        hub.fixtureAdmin{value: 1 ether}(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 1));
     }
 
     // ══════════════════════════════════════════════════════════
@@ -878,7 +976,7 @@ contract PoaManagerHubTest is Test {
 
     function testAddContractTypeCrossChainNoSatellitesReverts() public {
         vm.expectRevert(PoaManagerHub.NoActiveSatellites.selector);
-        hub.addContractTypeCrossChain("Widget", address(implV1));
+        hub.fixtureAdd("Widget", address(implV1));
     }
 
     // ══════════════════════════════════════════════════════════
@@ -890,7 +988,7 @@ contract PoaManagerHubTest is Test {
         hub.removeSatellite(0);
 
         vm.expectRevert(PoaManagerHub.NoActiveSatellites.selector);
-        hub.addContractTypeCrossChain("Widget", address(implV1));
+        hub.fixtureAdd("Widget", address(implV1));
     }
 
     // ══════════════════════════════════════════════════════════
@@ -903,7 +1001,7 @@ contract PoaManagerHubTest is Test {
         hub.removeSatellite(0);
 
         vm.expectRevert(PoaManagerHub.NoActiveSatellites.selector);
-        hub.adminCallCrossChain(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 1));
+        hub.fixtureAdmin(address(target), abi.encodeWithSignature("setValueOnlyPM(uint256)", 1));
     }
 
     // ══════════════════════════════════════════════════════════

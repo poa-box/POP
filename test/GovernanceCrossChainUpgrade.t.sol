@@ -4,6 +4,7 @@ import {MockModuleAuthority} from "./mocks/MockModuleAuthority.sol";
 import {AccessV2PermKeys} from "../src/libs/AccessV2PermKeys.sol";
 
 import "forge-std/Test.sol";
+import {RemoteCommand} from "../src/crosschain/RemoteCommand.sol";
 import "@openzeppelin/contracts/proxy/beacon/UpgradeableBeacon.sol";
 import "@openzeppelin/contracts/proxy/beacon/BeaconProxy.sol";
 
@@ -112,7 +113,7 @@ contract GovernanceCrossChainUpgradeTest is Test {
 
         // Register satellite on hub and add contract type on both chains
         hub.registerSatellite(SAT_DOMAIN, address(satellite));
-        hub.addContractTypeCrossChain("Widget", address(implV1));
+        hub.executeReviewed(_reviewedWidget(2, address(implV1), ""));
 
         // ── Governance: Executor (behind beacon proxy) ──
         hats = new MockHats();
@@ -169,6 +170,9 @@ contract GovernanceCrossChainUpgradeTest is Test {
 
         // Wire governance: HybridVoting is the Executor's allowed caller
         executor.setCaller(address(hv));
+        executor.renounceOwnership();
+        vm.warp(block.timestamp + 2);
+        vm.roll(block.number + 1);
 
         // Transfer Hub ownership to Executor (two-step: propose then accept)
         hub.transferOwnership(address(executor));
@@ -191,14 +195,14 @@ contract GovernanceCrossChainUpgradeTest is Test {
         batches[0][0] = IExecutor.Call({
             target: address(hub),
             value: 0.001 ether,
-            data: abi.encodeCall(PoaManagerHub.upgradeBeaconCrossChain, ("Widget", address(implV2), "v2"))
+            data: abi.encodeCall(PoaManagerHub.executeReviewed, (_reviewedWidget(1, address(implV2), "v2")))
         });
 
         batches[1] = new IExecutor.Call[](0); // NO option: empty batch
 
         vm.prank(alice);
         uint256[] memory hatIds = new uint256[](0);
-        hv.createProposal(bytes("Upgrade Widget to v2"), bytes32(0), 15, 2, batches, hatIds);
+        hv.createProposal(bytes("Upgrade Widget to v2"), bytes32(0), 1440, 2, batches, hatIds);
 
         // 2. Vote YES (alice + carol = 100% threshold, all YES)
         uint8[] memory yesIdx = new uint8[](1);
@@ -212,7 +216,7 @@ contract GovernanceCrossChainUpgradeTest is Test {
         hv.vote(0, yesIdx, weight);
 
         // 3. Advance past voting period and announce winner
-        vm.warp(block.timestamp + 16 minutes);
+        vm.warp(block.timestamp + 3 days + 1);
         vm.prank(alice);
         (uint256 winner, bool valid) = hv.announceWinner(0);
 
@@ -241,13 +245,13 @@ contract GovernanceCrossChainUpgradeTest is Test {
         batches[0][0] = IExecutor.Call({
             target: address(hub),
             value: 0.001 ether,
-            data: abi.encodeCall(PoaManagerHub.upgradeBeaconCrossChain, ("Widget", address(implV2), "v2"))
+            data: abi.encodeCall(PoaManagerHub.executeReviewed, (_reviewedWidget(1, address(implV2), "v2")))
         });
         batches[1] = new IExecutor.Call[](0);
 
         vm.prank(alice);
         uint256[] memory hatIds = new uint256[](0);
-        hv.createProposal(bytes("Upgrade Widget to v2"), bytes32(0), 15, 2, batches, hatIds);
+        hv.createProposal(bytes("Upgrade Widget to v2"), bytes32(0), 1440, 2, batches, hatIds);
 
         // Split vote: alice YES, carol NO → tie → invalid
         uint8[] memory yesIdx = new uint8[](1);
@@ -262,7 +266,7 @@ contract GovernanceCrossChainUpgradeTest is Test {
         vm.prank(carol);
         hv.vote(0, noIdx, weight);
 
-        vm.warp(block.timestamp + 16 minutes);
+        vm.warp(block.timestamp + 3 days + 1);
         vm.prank(alice);
         (, bool valid) = hv.announceWinner(0);
 
@@ -287,6 +291,25 @@ contract GovernanceCrossChainUpgradeTest is Test {
     // ══════════════════════════════════════════════════════════
     //  Helpers
     // ══════════════════════════════════════════════════════════
+
+    function _reviewedWidget(uint8 kind, address target, string memory version)
+        internal
+        view
+        returns (RemoteCommand.Release memory release)
+    {
+        release.home.kind = kind;
+        release.home.typeName = "Widget";
+        release.home.target = target;
+        release.home.runtimeHash = target.codehash;
+        release.home.version = version;
+        if (kind == 1) release.home.previousImplementation = address(implV1);
+        release.chainId = block.chainid;
+        release.hub = address(hub);
+        release.validUntil = uint64(block.timestamp + 30 days);
+        release.destinations = new RemoteCommand.Destination[](1);
+        release.destinations[0] =
+            RemoteCommand.Destination(0, SAT_DOMAIN, address(satellite), kind == 1 ? 0.001 ether : 0, release.home);
+    }
 
     function _deployRegistry() internal returns (ImplementationRegistry) {
         ImplementationRegistry regImpl = new ImplementationRegistry();

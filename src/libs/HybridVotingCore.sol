@@ -3,6 +3,7 @@ pragma solidity ^0.8.30;
 
 import "../HybridVoting.sol";
 import "./VotingErrors.sol";
+import {BallotPolicy, IBlockVotes} from "./BallotPolicy.sol";
 import "./VotingMath.sol";
 import {IExecutor} from "../Executor.sol";
 import "@openzeppelin/contracts/token/ERC20/IERC20.sol";
@@ -39,13 +40,16 @@ library HybridVotingCore {
         view
         returns (uint32)
     {
+        uint32 baseline = BallotPolicy.layout().snapshots[id].threshold == 0
+            ? l.quorum
+            : BallotPolicy.layout().snapshots[id].quorum;
         uint32 ov = l.proposalQuorumOverride[id];
-        if (ov == 0) return l.quorum;
+        if (ov == 0) return baseline;
         uint256 n = p.batches.length;
         for (uint256 i; i < n;) {
             if (p.batches[i].length > 0) {
                 // executable: override can only raise the bar
-                return ov > l.quorum ? ov : l.quorum;
+                return ov > baseline ? ov : baseline;
             }
             unchecked {
                 ++i;
@@ -53,6 +57,35 @@ library HybridVotingCore {
         }
         // non-executable signal poll: override replaces the global quorum
         return ov;
+    }
+
+    /// @dev Track only authority subjects in the frozen class configuration. Empty classes can
+    ///      occur only on signal polls. Subject/version ordering is stable within a binding ballot.
+    function electorateRevision(HybridVoting.Layout storage l, uint256 id) internal view returns (uint256) {
+        IMembershipAuthority authority = IMembershipAuthority(l.membershipAuthority);
+        HybridVoting.ClassConfig[] storage classes = l._proposals[id].classesSnapshot;
+        bytes32 revision;
+        for (uint256 c; c < classes.length; ++c) {
+            uint256 bound = l.proposalClassSubjects[id][c];
+            if (bound != 0) {
+                revision = keccak256(abi.encode(revision, bound, authority.electorateVersion(bound)));
+            } else {
+                for (uint256 n; n < classes[c].hatIds.length; ++n) {
+                    uint256 subject = classes[c].hatIds[n];
+                    revision = keccak256(abi.encode(revision, subject, authority.electorateVersion(subject)));
+                }
+            }
+        }
+        return uint256(revision);
+    }
+
+    function _checkElectorate(HybridVoting.Layout storage l, uint256 id, BallotPolicy.Snapshot storage p) private view {
+        if (
+            p.binding
+                && (p.authority != l.membershipAuthority
+                    || p.executor != address(l.executor)
+                    || p.electorateVersion != electorateRevision(l, id))
+        ) revert VotingErrors.ElectorateChanged();
     }
 
     function vote(uint256 id, uint8[] calldata idxs, uint8[] calldata weights) external {
@@ -66,6 +99,8 @@ library HybridVotingCore {
         address a = l.membershipAuthority;
         if (a == address(0)) revert VotingErrors.ZeroAddress();
         // Authority-path anti-packing anchor: only members active AT OR BEFORE creation may vote.
+        BallotPolicy.Snapshot storage policy = BallotPolicy.layout().snapshots[id];
+        _checkElectorate(l, id, policy);
         uint64 createdAt = l.proposalCreatedAt[id];
 
         // Check poll-level restrictions. `pollHatIds` are opaque uint256 ids (Hats ids on the legacy
@@ -100,8 +135,9 @@ library HybridVotingCore {
         for (uint256 c; c < classCount;) {
             HybridVoting.ClassConfig memory cls = p.classesSnapshot[c];
             uint256 rawPower;
-            bool member = (voter == address(l.executor)) || _classMemberAuthority(l, a, id, c, cls, voter, createdAt);
-            rawPower = member ? _classPower(voter, cls) : 0;
+            bool member = (!policy.binding && voter == address(l.executor))
+                || _classMemberAuthority(l, a, id, c, cls, voter, createdAt);
+            rawPower = member ? _classPower(voter, cls, policy) : 0;
             classRawPowers[c] = rawPower;
             p.classTotalsRaw[c] += rawPower;
             unchecked {
@@ -177,12 +213,20 @@ library HybridVotingCore {
     ) internal view returns (bool) {
         uint256 sid = l.proposalClassSubjects[id][classIdx];
         if (sid != 0) {
-            return VotingMath.activationOk(IMembershipAuthority(a).activeMemberSince(sid, voter), createdAt);
+            return VotingMath.activationOk(
+                IMembershipAuthority(a).activeMemberSince(sid, voter),
+                createdAt,
+                BallotPolicy.layout().snapshots[id].binding
+            );
         }
         uint256 n = cls.hatIds.length;
         if (n == 0) return true; // open class (legacy `cls.hatIds.length == 0` parity)
         for (uint256 i; i < n;) {
-            if (VotingMath.activationOk(IMembershipAuthority(a).activeMemberSince(cls.hatIds[i], voter), createdAt)) {
+            if (VotingMath.activationOk(
+                    IMembershipAuthority(a).activeMemberSince(cls.hatIds[i], voter),
+                    createdAt,
+                    BallotPolicy.layout().snapshots[id].binding
+                )) {
                 return true;
             }
             unchecked {
@@ -192,25 +236,19 @@ library HybridVotingCore {
         return false;
     }
 
-    /// @dev Post-gate class power (strategy math shared by both paths; UNTOUCHED from v1).
-    function _classPower(address voter, HybridVoting.ClassConfig memory cls) internal view returns (uint256) {
+    /// @dev Binding weight is fixed at a completed block. Signal polls retain the legacy balance strategy.
+    function _classPower(address voter, HybridVoting.ClassConfig memory cls, BallotPolicy.Snapshot storage policy)
+        internal
+        view
+        returns (uint256)
+    {
         if (cls.strategy == HybridVoting.ClassStrategy.DIRECT) {
-            return 100; // Direct democracy: 1 person = 100 raw points
+            return 100;
         } else if (cls.strategy == HybridVoting.ClassStrategy.ERC20_BAL) {
-            // ────────────────────────── H-06 SECURITY INVARIANT ──────────────────────────
-            // This branch reads a LIVE ERC20 balance at vote time (no snapshot). Any asset
-            // configured for an ERC20_BAL class MUST be non-transferable / soulbound, or a
-            // voter can FLASH-LOAN (or borrow, or momentarily receive) a large balance,
-            // cast a vote with inflated power, and return the tokens in the same block —
-            // buying governance for the cost of a flash-loan fee. The ParticipationToken
-            // live-count is intentional and safe ONLY because PT is soulbound (non-transferable).
-            // Do NOT wire a transferable ERC20 into an ERC20_BAL class. See
-            // GovernanceFactory._updateClassesWithTokenAndHats for the deploy-time counterpart.
-            // ──────────────────────────────────────────────────────────────────────────────
-            uint256 balance = IERC20(cls.asset).balanceOf(voter);
-            if (balance < cls.minBalance) return 0;
-            uint256 power = cls.quadratic ? VotingMath.sqrt(balance) : balance;
-            return power * 100; // Scale to match existing system
+            uint256 balance = policy.binding
+                ? IBlockVotes(cls.asset).getPastVotes(voter, policy.voteBlock)
+                : IERC20(cls.asset).balanceOf(voter);
+            return VotingMath.powerPT(balance, cls.minBalance, cls.quadratic) * 100;
         }
 
         return 0;
@@ -220,6 +258,8 @@ library HybridVotingCore {
         HybridVoting.Layout storage l = _layout();
         HybridVoting.Proposal storage p = l._proposals[id];
         if (p.executed) revert VotingErrors.AlreadyExecuted();
+        BallotPolicy.Snapshot storage policy = BallotPolicy.layout().snapshots[id];
+        _checkElectorate(l, id, policy);
         // H-05 (issue #140): set `executed` up-front as an in-flight reentrancy lock (the
         // HybridVoting facade has no nonReentrant modifier, so `executed` is the only guard
         // during the external executor call). On a *reverting* execution we RESET it to false
@@ -283,13 +323,14 @@ library HybridVotingCore {
             perOptionPerClassRaw,
             p.classTotalsRaw,
             slices,
-            l.thresholdPct,
-            true // strict majority required
+            policy.threshold == 0 ? l.thresholdPct : policy.threshold,
+            true // The winning option must have a strict lead.
         );
 
         IExecutor.Call[] storage batch = p.batches[winner];
         bool didExecute = false;
         if (valid && batch.length > 0) {
+            BallotPolicy.checkExecution(policy);
             // No self-target guard: a winning batch MAY target this HybridVoting proxy to change
             // its own onlyExecutor config (governance self-amendment — the intended mechanism).
             // Reentrancy is already prevented by the `executed` in-flight lock set above.

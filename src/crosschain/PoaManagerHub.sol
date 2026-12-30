@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 import {Ownable2Step, Ownable} from "@openzeppelin/contracts/access/Ownable2Step.sol";
 import {IMailbox} from "./interfaces/IHyperlane.sol";
+import {RemoteCommand} from "./RemoteCommand.sol";
 import {PoaManager} from "../PoaManager.sol";
 
 /// @title PoaManagerHub
@@ -32,6 +33,12 @@ contract PoaManagerHub is Ownable2Step {
     SatelliteConfig[] public satellites;
     uint256 public activeSatelliteCount;
     bool public paused;
+    error ReviewedReleaseRequired();
+    mapping(bytes32 => uint64) public dispatchedSequence;
+    mapping(bytes32 => mapping(uint64 => bytes32)) public dispatchedDigest;
+    event ExpiredSkipDispatched(uint32 indexed domain, bytes32 indexed stream, uint64 sequence, bytes32 oldDigest);
+    event CommandDispatched(uint32 indexed destination, bytes32 indexed messageId, bytes32 indexed digest);
+    error InvalidCommand();
 
     /*──────────── Errors ──────────────*/
     error IsPaused();
@@ -59,18 +66,13 @@ contract PoaManagerHub is Ownable2Step {
 
     /*══════════════════ Upgrade Functions ══════════════════*/
 
-    /// @notice Upgrade a beacon on the home chain AND propagate to all active satellites.
-    /// @dev    Send enough ETH to cover Hyperlane protocol fees for all active satellites.
+    /// @notice Legacy ABI, retired. Use executeReviewed with per-domain commitments.
     function upgradeBeaconCrossChain(string calldata typeName, address newImpl, string calldata version)
         external
         payable
         onlyOwner
     {
-        if (paused) revert IsPaused();
-        uint256 preBalance = address(this).balance - msg.value;
-        poaManager.upgradeBeacon(typeName, newImpl, version);
-        emit CrossChainUpgradeDispatched(keccak256(bytes(typeName)), newImpl, version);
-        _broadcast(abi.encode(MSG_UPGRADE_BEACON, typeName, newImpl, version), preBalance);
+        revert ReviewedReleaseRequired();
     }
 
     /// @notice Upgrade a beacon on the home chain only (no cross-chain propagation).
@@ -85,15 +87,9 @@ contract PoaManagerHub is Ownable2Step {
         poaManager.addContractType(typeName, impl);
     }
 
-    /// @notice Register a new contract type on the home chain AND propagate to satellites.
-    /// @dev    Satellites must have the implementation already deployed at `impl`.
-    ///         Send enough ETH to cover Hyperlane protocol fees for all active satellites.
+    /// @notice Legacy ABI, retired. Use executeReviewed with per-domain commitments.
     function addContractTypeCrossChain(string calldata typeName, address impl) external payable onlyOwner {
-        if (paused) revert IsPaused();
-        uint256 preBalance = address(this).balance - msg.value;
-        poaManager.addContractType(typeName, impl);
-        emit CrossChainAddTypeDispatched(keccak256(bytes(typeName)), typeName, impl);
-        _broadcast(abi.encode(MSG_ADD_CONTRACT_TYPE, typeName, impl), preBalance);
+        revert ReviewedReleaseRequired();
     }
 
     /*══════════════════ Admin Call Passthrough ══════════════════*/
@@ -105,16 +101,9 @@ contract PoaManagerHub is Ownable2Step {
         return poaManager.adminCall(target, data);
     }
 
-    /// @notice Execute an admin call on the home chain AND propagate to all active satellites.
-    /// @dev    Send enough ETH to cover Hyperlane protocol fees for all active satellites.
-    ///         The satellite's PoaManager will call `adminCall(target, data)` on receipt.
-    ///         NOTE: `target` must exist at the same address on all satellite chains.
+    /// @notice Legacy ABI, retired. Use executeReviewed with per-domain commitments.
     function adminCallCrossChain(address target, bytes calldata data) external payable onlyOwner {
-        if (paused) revert IsPaused();
-        uint256 preBalance = address(this).balance - msg.value;
-        poaManager.adminCall(target, data);
-        emit CrossChainAdminCallDispatched(target, data);
-        _broadcast(abi.encode(MSG_ADMIN_CALL, target, data), preBalance);
+        revert ReviewedReleaseRequired();
     }
 
     /*══════════════════ Registry Passthrough ══════════════════*/
@@ -189,32 +178,131 @@ contract PoaManagerHub is Ownable2Step {
 
     /*══════════════════ Internal ══════════════════*/
 
-    /// @dev Dispatches payload to every active satellite via Hyperlane. Handles fee split + refund.
-    function _broadcast(bytes memory payload, uint256 preBalance) internal {
-        uint256 count = activeSatelliteCount;
-        if (count == 0) revert NoActiveSatellites();
-        uint256 fee = msg.value / count;
-        uint256 len = satellites.length;
-        for (uint256 i; i < len;) {
-            SatelliteConfig storage sat = satellites[i];
-            if (sat.active) {
-                mailbox.dispatch{value: fee}(sat.domain, sat.satellite, payload);
-            }
-            unchecked {
-                ++i;
-            }
-        }
-        _refundExcess(preBalance);
+    /// @notice Apply exactly the reviewed local command and dispatch the approved payload and fee
+    /// to every active destination. All local effects and dispatches revert together on failure.
+    function executeReviewed(RemoteCommand.Release calldata release) external payable onlyOwner {
+        _executeReviewed(release);
     }
 
-    /// @dev Refunds only the caller's overpayment (integer division remainder).
-    ///      Pre-existing contract balance (e.g. Hyperlane refunds) is preserved.
-    function _refundExcess(uint256 preBalance) internal {
-        uint256 excess = address(this).balance - preBalance;
-        if (excess > 0) {
-            (bool ok,) = msg.sender.call{value: excess}("");
+    function _executeReviewed(RemoteCommand.Release memory release) internal {
+        if (paused) revert IsPaused();
+        if (activeSatelliteCount == 0) revert NoActiveSatellites();
+        if (
+            release.hub != address(this) || release.chainId != block.chainid
+                || release.validUntil < block.timestamp + RemoteCommand.DELIVERY_MARGIN
+                || release.destinations.length != activeSatelliteCount
+        ) revert InvalidCommand();
+
+        RemoteCommand.Action memory action = release.home;
+        _checkAction(action);
+        bytes32 typeId = keccak256(bytes(action.typeName));
+        if (action.kind == MSG_UPGRADE_BEACON) {
+            if (poaManager.getCurrentImplementationById(typeId) != action.previousImplementation) {
+                revert InvalidCommand();
+            }
+            poaManager.upgradeBeacon(action.typeName, action.target, action.version);
+            emit CrossChainUpgradeDispatched(typeId, action.target, action.version);
+        } else if (action.kind == MSG_ADD_CONTRACT_TYPE) {
+            poaManager.addContractType(action.typeName, action.target);
+            emit CrossChainAddTypeDispatched(typeId, action.typeName, action.target);
+        } else {
+            bytes memory result = poaManager.adminCall(action.target, action.data);
+            RemoteCommand.checkReturn(result, action.returnHash);
+            emit CrossChainAdminCallDispatched(action.target, action.data);
+        }
+        RemoteCommand.checkState(action.afterChecks);
+        uint256 remainingFee = msg.value;
+        for (uint256 i; i < release.destinations.length; ++i) {
+            RemoteCommand.Destination memory dest = release.destinations[i];
+            if (i > 0 && dest.index <= release.destinations[i - 1].index) revert InvalidCommand();
+            if (
+                dest.action.kind != action.kind || keccak256(bytes(dest.action.typeName)) != typeId
+                    || keccak256(bytes(dest.action.version)) != keccak256(bytes(action.version))
+            ) revert InvalidCommand();
+            if (dest.fee > remainingFee) revert InvalidCommand();
+            remainingFee -= dest.fee;
+            _dispatchReviewed(dest, release.validUntil);
+        }
+        if (remainingFee != 0) {
+            (bool ok,) = msg.sender.call{value: remainingFee}("");
             if (!ok) revert TransferFailed();
         }
+    }
+
+    function _checkAction(RemoteCommand.Action memory action) private view {
+        if (action.kind < 1 || action.kind > 3) revert InvalidCommand();
+        RemoteCommand.checkCode(action.target, action.runtimeHash);
+        for (uint256 i; i < action.dependencies.length; ++i) {
+            RemoteCommand.checkCode(action.dependencies[i].target, action.dependencies[i].runtimeHash);
+        }
+        if (action.kind == MSG_ADMIN_CALL && (action.beforeChecks.length == 0 || action.afterChecks.length == 0)) {
+            revert InvalidCommand();
+        }
+        RemoteCommand.checkState(action.beforeChecks);
+    }
+
+    /// @notice Dispatch a destination-specific repair or retry without changing home state.
+    function dispatchReviewed(RemoteCommand.Destination calldata destination, uint64 validUntil)
+        external
+        payable
+        onlyOwner
+    {
+        if (paused) revert IsPaused();
+        if (destination.fee != msg.value) revert InvalidCommand();
+        _dispatchReviewed(destination, validUntil);
+    }
+
+    function _dispatchReviewed(RemoteCommand.Destination memory dest, uint64 validUntil) private {
+        SatelliteConfig storage sat = satellites[dest.index];
+        if (!sat.active) revert SatelliteNotActive();
+        if (
+            validUntil < block.timestamp + RemoteCommand.DELIVERY_MARGIN || dest.domain != sat.domain
+                || bytes32(uint256(uint160(dest.recipient))) != sat.satellite || dest.action.runtimeHash == bytes32(0)
+                || dest.action.target == address(0) || dest.action.kind < 1 || dest.action.kind > 3
+        ) {
+            revert InvalidCommand();
+        }
+        if (
+            dest.action.kind == MSG_ADMIN_CALL
+                && (dest.action.beforeChecks.length == 0 || dest.action.afterChecks.length == 0)
+        ) revert InvalidCommand();
+        _dispatch(sat, dest.action, validUntil, dest.fee);
+    }
+
+    function _dispatch(SatelliteConfig storage sat, RemoteCommand.Action memory action, uint64 validUntil, uint256 fee)
+        private
+    {
+        bytes32 key = keccak256(abi.encode(sat.domain, sat.satellite, RemoteCommand.stream(action)));
+        RemoteCommand.Envelope memory env = RemoteCommand.Envelope({
+            destination: sat.domain,
+            recipient: address(uint160(uint256(sat.satellite))),
+            sequence: ++dispatchedSequence[key],
+            validUntil: validUntil,
+            action: action
+        });
+        bytes memory payload = abi.encode(RemoteCommand.VERSION, env);
+        dispatchedDigest[key][env.sequence] = keccak256(payload);
+        bytes32 messageId = mailbox.dispatch{value: fee}(sat.domain, sat.satellite, payload);
+        emit CommandDispatched(sat.domain, messageId, keccak256(payload));
+    }
+
+    /// @notice Explicitly close an expired sequence without applying its effects. Authenticated
+    /// by the Hub owner, including the full original command, its deadline and its destination.
+    function skipExpired(uint256 index, RemoteCommand.Envelope calldata original) external payable onlyOwner {
+        if (paused) revert IsPaused();
+        SatelliteConfig storage sat = satellites[index];
+        bytes32 stream = RemoteCommand.stream(original.action);
+        bytes32 key = keccak256(abi.encode(sat.domain, sat.satellite, stream));
+        bytes32 digest = keccak256(abi.encode(RemoteCommand.VERSION, original));
+        if (
+            !sat.active || original.validUntil >= block.timestamp || original.destination != sat.domain
+                || bytes32(uint256(uint160(original.recipient))) != sat.satellite
+                || dispatchedDigest[key][original.sequence] != digest
+        ) {
+            revert InvalidCommand();
+        }
+        mailbox.dispatch{value: msg.value}(sat.domain, sat.satellite, abi.encode(RemoteCommand.SKIP_EXPIRED, original));
+        emit ExpiredSkipDispatched(sat.domain, stream, original.sequence, digest);
     }
 
     /// @dev Accept ETH (e.g. Hyperlane fee refunds).

@@ -411,6 +411,7 @@ interface IMembershipAuthority {
         view
         returns (bool present, AccessV2Types.RuleKind kind, AccessV2Types.RuleAuthor author, bool delegable);
 
+    function subjectDefaultAllow(uint256 subjectId) external view returns (bool);
     function getSubject(uint256 subjectId) external view returns (SubjectInfo memory);
     function getManagerConfig(uint256 subjectId) external view returns (ManagerConfig memory);
     function getPending(uint256 pendingId) external view returns (PendingAction memory);
@@ -423,6 +424,10 @@ interface IMembershipAuthority {
     function subjectCount() external view returns (uint256);
     function executor() external view returns (address);
     function orgId() external view returns (bytes32);
+    function electorateVersion() external view returns (uint256);
+    /// @notice Returns zero for an unknown subject.
+    function electorateVersion(uint256 subject) external view returns (uint256);
+
     function paused() external view returns (bool);
 
     // Mandated ops/debug views (R3).

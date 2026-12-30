@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: AGPL-3.0-only
 pragma solidity ^0.8.20;
+import {ProtocolTimelock} from "../src/ProtocolTimelock.sol";
+import {ProtocolCustody} from "../script/helpers/ProtocolCustody.sol";
 import {MockModuleAuthority} from "./mocks/MockModuleAuthority.sol";
 import {AccessV2PermKeys} from "../src/libs/AccessV2PermKeys.sol";
 
@@ -38,6 +40,7 @@ contract DDVotingTest is Test {
     uint256 constant CREATOR_HAT_ID = 2;
 
     function setUp() public {
+        vm.warp(100);
         hats = new MockHats();
         exec = new MockExecutor();
 
@@ -165,11 +168,11 @@ contract DDVotingTest is Test {
     function testCreateProposalBasic() public {
         vm.prank(address(exec));
         dd.setConfig(DirectDemocracyVoting.ConfigKey.TARGET_ALLOWED, abi.encode(address(0xdead), true));
-        IExecutor.Call[][] memory b = new IExecutor.Call[][](1);
+        IExecutor.Call[][] memory b = new IExecutor.Call[][](2);
         b[0] = new IExecutor.Call[](1);
         b[0][0] = IExecutor.Call({target: address(0xdead), value: 0, data: ""});
         vm.prank(creator);
-        dd.createProposal(bytes("Hello"), bytes32(0), 10, 1, b, new uint256[](0));
+        dd.createProposal(bytes("Hello"), bytes32(0), 1440, 2, b, new uint256[](0));
         assertEq(dd.proposalsCount(), 1);
     }
 
@@ -415,7 +418,7 @@ contract DDVotingTest is Test {
         // Option 0: Alice wins -> mint executive hat to Alice
         // Option 1: Bob wins -> mint executive hat to Bob
         // Option 2: Charlie wins -> mint executive hat to Charlie
-        IExecutor.Call[][] memory batches = new IExecutor.Call[][](3);
+        IExecutor.Call[][] memory batches = new IExecutor.Call[][](4);
 
         // Alice option (index 0)
         batches[0] = new IExecutor.Call[](1);
@@ -443,7 +446,9 @@ contract DDVotingTest is Test {
 
         // Create the election proposal
         vm.prank(creator);
-        dd.createProposal(bytes("Election: Choose new executive leader"), bytes32(0), 60, 3, batches, new uint256[](0));
+        dd.createProposal(
+            bytes("Election: Choose new executive leader"), bytes32(0), 1440, 4, batches, new uint256[](0)
+        );
         uint256 proposalId = dd.proposalsCount() - 1;
 
         // Verify no candidates have the hat initially
@@ -460,8 +465,11 @@ contract DDVotingTest is Test {
         vm.prank(voter);
         dd.vote(proposalId, idx, weights);
 
+        vm.prank(creator);
+        dd.vote(proposalId, idx, weights);
+
         // Fast forward past voting period
-        vm.warp(block.timestamp + 61 minutes);
+        vm.warp(block.timestamp + 3 days);
 
         // Announce winner and execute - Bob should get the hat
         (uint256 winner, bool valid) = dd.announceWinner(proposalId);
@@ -492,7 +500,7 @@ contract DDVotingTest is Test {
         dd.setConfig(DirectDemocracyVoting.ConfigKey.TARGET_ALLOWED, abi.encode(address(hats), true));
 
         // Create election where winner gets both executive and manager hats
-        IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
+        IExecutor.Call[][] memory batches = new IExecutor.Call[][](3);
 
         // Alice option: gets both hats
         batches[0] = new IExecutor.Call[](2);
@@ -517,7 +525,7 @@ contract DDVotingTest is Test {
 
         // Create the election proposal
         vm.prank(creator);
-        dd.createProposal(bytes("Election: Different privileges"), bytes32(0), 60, 2, batches, new uint256[](0));
+        dd.createProposal(bytes("Election: Different privileges"), bytes32(0), 1440, 3, batches, new uint256[](0));
         uint256 proposalId = dd.proposalsCount() - 1;
 
         // Vote for Alice (option 0) who gets both hats
@@ -529,8 +537,11 @@ contract DDVotingTest is Test {
         vm.prank(voter);
         dd.vote(proposalId, idx, weights);
 
+        vm.prank(creator);
+        dd.vote(proposalId, idx, weights);
+
         // Fast forward and execute
-        vm.warp(block.timestamp + 61 minutes);
+        vm.warp(block.timestamp + 3 days);
         (uint256 winner, bool valid) = dd.announceWinner(proposalId);
 
         assertTrue(valid, "Vote should be valid");
@@ -736,15 +747,210 @@ contract DDVotingTest is Test {
         vm.prank(address(exec));
         dd.setConfig(DirectDemocracyVoting.ConfigKey.TARGET_ALLOWED, abi.encode(address(dd), true));
 
-        IExecutor.Call[][] memory b = new IExecutor.Call[][](1);
+        IExecutor.Call[][] memory b = new IExecutor.Call[][](2);
         b[0] = new IExecutor.Call[](1);
         b[0][0] = IExecutor.Call({target: address(dd), value: 0, data: abi.encodeWithSignature("pause()")});
         vm.prank(creator);
         // No revert: self-targeting is allowed now that address(dd) is allow-listed.
-        dd.createProposal(bytes("Self Amend"), bytes32(0), 10, 1, b, new uint256[](0));
+        dd.createProposal(bytes("Self Amend"), bytes32(0), 1440, 2, b, new uint256[](0));
     }
 
     /// @notice A non-allow-listed target (including self when NOT allow-listed) still reverts.
+    function testCheckedActionRequiresUnderlyingTargetOnAllowlist() public {
+        vm.prank(address(exec));
+        dd.setConfig(DirectDemocracyVoting.ConfigKey.TARGET_ALLOWED, abi.encode(address(exec), true));
+        IExecutor.Call[][] memory options = new IExecutor.Call[][](2);
+        options[0] = new IExecutor.Call[](1);
+        options[0][0] = IExecutor.Call(
+            address(exec), 0, abi.encodeCall(Executor.checkedCall, (address(0x456), bytes(""), keccak256(bytes(""))))
+        );
+        vm.prank(creator);
+        vm.expectRevert(VotingErrors.TargetNotAllowed.selector);
+        dd.createProposal("Checked", bytes32(0), 1440, 2, options, new uint256[](0));
+    }
+
+    function _setAllowed(address target_, bool allowed) private {
+        vm.prank(address(exec));
+        dd.setConfig(DirectDemocracyVoting.ConfigKey.TARGET_ALLOWED, abi.encode(target_, allowed));
+    }
+
+    function _controllerBallot(address target_, bytes memory payload) private {
+        IExecutor.Call[][] memory options = new IExecutor.Call[][](2);
+        options[0] = new IExecutor.Call[](1);
+        options[0][0] = IExecutor.Call(target_, 0, payload);
+        vm.prank(creator);
+        dd.createProposal("Controller", 0, 1440, 2, options, new uint256[](0));
+    }
+
+    function testDirectBindingTimingIsOptionalAndFixedForEachBallot() public {
+        MutableTarget target = new MutableTarget();
+        _setAllowed(address(target), true);
+        IExecutor.Call[][] memory options = new IExecutor.Call[][](2);
+        options[0] = new IExecutor.Call[](1);
+        options[0][0] = IExecutor.Call(address(target), 0, abi.encodeCall(target.poke, ()));
+        uint256[] memory electorate = new uint256[](0);
+        vm.startPrank(creator);
+        dd.createProposal("Default", 0, 1, 2, options, electorate);
+        dd.createProposal("No expiry", 0, 1, 2, options, electorate);
+        vm.expectRevert(VotingErrors.Unauthorized.selector);
+        dd.setBindingTiming(5, 20 minutes, 1 hours);
+        vm.stopPrank();
+        vm.startPrank(address(exec));
+        vm.expectRevert(VotingErrors.DurationOutOfRange.selector);
+        dd.setBindingTiming(43_201, 0, 0);
+        dd.setBindingTiming(5, 20 minutes, 1 hours);
+        vm.stopPrank();
+        vm.startPrank(creator);
+        vm.expectRevert(VotingErrors.DurationOutOfRange.selector);
+        dd.createProposal("Below org minimum", 0, 4, 2, options, electorate);
+        dd.createProposal("Reviewed", 0, 5, 2, options, electorate);
+        dd.createProposal("Expires", 0, 5, 2, options, electorate);
+        dd.createProposal("Signal", 0, 1, 1, new IExecutor.Call[][](0), electorate);
+        vm.stopPrank();
+        uint8[] memory yes = new uint8[](1);
+        uint8[] memory weights = new uint8[](1);
+        weights[0] = 100;
+        vm.startPrank(voter);
+        for (uint256 id; id < 5; ++id) {
+            dd.vote(id, yes, weights);
+        }
+        vm.stopPrank();
+
+        vm.warp(dd.proposalEndTimestamp(0) + 1);
+        dd.announceWinner(0);
+        (, bool valid) = dd.announceWinner(4);
+        assertTrue(valid);
+        assertEq(target.pokeCount(), 1);
+        vm.prank(address(exec));
+        dd.setBindingTiming(0, 0, 0);
+        uint256 ready = dd.proposalEndTimestamp(2) + 20 minutes;
+        vm.warp(ready - 1);
+        vm.expectRevert(VotingErrors.ExecutionTooEarly.selector);
+        dd.announceWinner(2);
+        vm.warp(ready);
+        dd.announceWinner(2);
+        vm.warp(ready + 1 hours + 1);
+        vm.expectRevert(VotingErrors.ExecutionExpired.selector);
+        dd.announceWinner(3);
+        vm.warp(ready + 90 days);
+        dd.announceWinner(1);
+        assertEq(target.pokeCount(), 3);
+    }
+
+    function testBindingBallotHonorsConfiguredSupportAndQuorumAtCreation() public {
+        MutableTarget target = new MutableTarget();
+        _setAllowed(address(target), true);
+        IExecutor.Call[][] memory options = new IExecutor.Call[][](3);
+        options[0] = new IExecutor.Call[](1);
+        options[0][0] = IExecutor.Call(address(target), 0, abi.encodeCall(target.poke, ()));
+        vm.startPrank(address(exec));
+        dd.setConfig(DirectDemocracyVoting.ConfigKey.QUORUM, abi.encode(uint32(1)));
+        dd.setConfig(DirectDemocracyVoting.ConfigKey.THRESHOLD, abi.encode(uint8(40)));
+        vm.stopPrank();
+        vm.prank(creator);
+        dd.createProposal("Change", 0, 1440, 3, options, new uint256[](0));
+        vm.prank(address(exec));
+        dd.setConfig(DirectDemocracyVoting.ConfigKey.QUORUM, abi.encode(uint32(2)));
+        vm.prank(creator);
+        dd.createProposal("Change", 0, 1440, 3, options, new uint256[](0));
+
+        uint8[] memory indices = new uint8[](3);
+        indices[1] = 1;
+        indices[2] = 2;
+        uint8[] memory weights = new uint8[](3);
+        weights[0] = 40;
+        weights[1] = 35;
+        weights[2] = 25;
+        vm.startPrank(voter);
+        dd.vote(0, indices, weights);
+        dd.vote(1, indices, weights);
+        vm.stopPrank();
+        vm.prank(address(exec));
+        dd.setConfig(DirectDemocracyVoting.ConfigKey.THRESHOLD, abi.encode(uint8(75)));
+        vm.warp(dd.proposalEndTimestamp(1) + 2 days);
+        (, bool valid) = dd.announceWinner(0);
+        assertTrue(valid);
+        (, valid) = dd.announceWinner(1);
+        assertFalse(valid);
+        assertEq(target.pokeCount(), 1);
+    }
+
+    function testBindingQuorumZeroStillRequiresAPositiveVote() public {
+        MutableTarget target = new MutableTarget();
+        _setAllowed(address(target), true);
+        _controllerBallot(address(target), abi.encodeCall(target.poke, ()));
+        vm.warp(dd.proposalEndTimestamp(0) + 2 days);
+        (, bool valid) = dd.announceWinner(0);
+        assertFalse(valid);
+        assertEq(target.pokeCount(), 0);
+    }
+
+    function testControllerBatchChecksEveryRecipientAtCreationAndDispatch() public {
+        ProtocolTimelock timelock = new ProtocolTimelock(address(exec), makeAddr("guardian"), 2 days);
+        MutableTarget target_ = new MutableTarget();
+        address recipient = makeAddr("native recipient");
+        ProtocolTimelock.CheckedCall memory action;
+        action.target = address(target_);
+        action.runtimeHash = address(target_).codehash;
+        action.data = abi.encodeCall(target_.poke, ());
+        action.returnHash = keccak256("");
+        action.beforeChecks =
+            ProtocolCustody.check(address(target_), abi.encodeCall(target_.pokeCount, ()), keccak256(abi.encode(0)));
+        action.afterChecks =
+            ProtocolCustody.check(address(target_), abi.encodeCall(target_.pokeCount, ()), keccak256(abi.encode(1)));
+
+        address[] memory targets = new address[](2);
+        targets[0] = recipient;
+        targets[1] = address(timelock);
+        uint256[] memory values = new uint256[](2);
+        values[0] = 1 ether;
+        bytes[] memory payloads = new bytes[](2);
+        payloads[1] = abi.encodeCall(timelock.callChecked, (action));
+        bytes memory schedule = abi.encodeCall(timelock.scheduleBatch, (targets, values, payloads, 0, 0, 2 days));
+        _setAllowed(address(timelock), true);
+        _setAllowed(recipient, true);
+        vm.expectRevert(VotingErrors.TargetNotAllowed.selector);
+        _controllerBallot(address(timelock), schedule);
+        _setAllowed(address(target_), true);
+        uint256 id = dd.proposalsCount();
+        _controllerBallot(address(timelock), schedule);
+        uint8[] memory options = new uint8[](1);
+        uint8[] memory weights = new uint8[](1);
+        weights[0] = 100;
+        vm.prank(creator);
+        dd.vote(id, options, weights);
+        vm.prank(voter);
+        dd.vote(id, options, weights);
+        vm.warp(block.timestamp + 3 days);
+        _setAllowed(recipient, false);
+        vm.expectRevert(VotingErrors.TargetNotAllowed.selector);
+        dd.announceWinner(id);
+        _setAllowed(recipient, true);
+        (, bool valid) = dd.announceWinner(id);
+        assertTrue(valid);
+        vm.warp(block.timestamp + 2 days);
+        vm.deal(address(timelock), 1 ether);
+        timelock.executeBatch(targets, values, payloads, 0, 0);
+        assertEq(recipient.balance, 1 ether);
+        assertEq(target_.pokeCount(), 1);
+    }
+
+    function testControllerEnvelopesInsideCheckedExecutorActionsRequireRecipient() public {
+        ProtocolTimelock timelock = new ProtocolTimelock(address(exec), makeAddr("guardian"), 2 days);
+        address recipient = makeAddr("payment recipient");
+        bytes memory schedule = abi.encodeCall(timelock.schedule, (recipient, 1 ether, bytes(""), 0, 0, 2 days));
+        bytes memory wrapped = abi.encodeCall(Executor.checkedCall, (address(timelock), schedule, keccak256("")));
+        _setAllowed(address(timelock), true);
+        _setAllowed(address(exec), true);
+        vm.expectRevert(VotingErrors.TargetNotAllowed.selector);
+        _controllerBallot(address(exec), wrapped);
+        bytes memory execute = abi.encodeCall(timelock.execute, (recipient, 1 ether, bytes(""), 0, 0));
+        vm.expectRevert(VotingErrors.TargetNotAllowed.selector);
+        _controllerBallot(address(timelock), execute);
+        _setAllowed(recipient, true);
+        _controllerBallot(address(exec), wrapped);
+    }
+
     function testSelfTargetStillNeedsAllowlist() public {
         IExecutor.Call[][] memory b = new IExecutor.Call[][](1);
         b[0] = new IExecutor.Call[](1);
@@ -768,7 +974,7 @@ contract DDVotingTest is Test {
         b[0][0] = IExecutor.Call({target: address(target), value: 0, data: abi.encodeCall(MutableTarget.poke, ())});
         b[1] = new IExecutor.Call[](0);
         vm.prank(creator);
-        dd.createProposal(bytes("Retryable"), bytes32(0), 10, 2, b, new uint256[](0));
+        dd.createProposal(bytes("Retryable"), bytes32(0), 1440, 2, b, new uint256[](0));
         uint256 id = dd.proposalsCount() - 1;
 
         uint8[] memory idx = new uint8[](1);
@@ -777,7 +983,9 @@ contract DDVotingTest is Test {
         w[0] = 100;
         vm.prank(voter);
         dd.vote(id, idx, w);
-        vm.warp(block.timestamp + 11 minutes);
+        vm.prank(creator);
+        dd.vote(id, idx, w);
+        vm.warp(block.timestamp + 3 days);
 
         // First finalize: execution reverts inside the executor, but announceWinner does NOT revert.
         vm.expectEmit(true, true, false, false);

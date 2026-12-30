@@ -12,6 +12,15 @@
 # have the second voter vote (frontend) DURING that window before it announces.
 # ============================================================================
 set -euo pipefail
+. script/accessv2/tools/governor-schedule.sh
+
+verify_execution() { # transaction hash, proposal id, reviewed JSON batch
+  local executor
+  executor=$(cast call "$HV" 'executor()(address)' --rpc-url "$CHAIN")
+  cast receipt "$1" --rpc-url "$CHAIN" --json | python3 script/accessv2/tools/verify-execution.py \
+    "$HV" "$executor" "$2" "$(cast keccak 'Winner(uint256,uint256,bool,bool,uint64)')" "$(cast keccak 'BatchExecuted(uint256,uint256)')" "$3"
+}
+
 
 # Self-contained: load .env from the repo root ourselves (forge does this too; plain shells do not).
 if [ -f .env ]; then set -a; . ./.env; set +a; fi
@@ -22,10 +31,8 @@ KEY="${PRIVATE_KEY:-${DEPLOYER_PRIVATE_KEY:-}}"
 ORG="${1:?ORG required: TEST6|DP|KUBI|POA}"
 KIND="${2:?KIND required: seed|cutover}"
 INDEX="${3:?INDEX required}"
-MINUTES="${4:-15}"
 
 SENDER=0xA6F4D9f44Dd980b7168D829d5f74c2b00a46b2c9
-PEF_TOPIC=0x0ae3aa696c9a6a8953133664900a83b143226935d35bf0af3a07b0652f1802cf
 
 case "$ORG" in
   TEST6) CHAIN=gnosis;   HV=0xF642DdE77848dC195c8089F4042A311Ed650d7a6; GAS=4000000; ORGFILE=test6 ;;
@@ -34,6 +41,7 @@ case "$ORG" in
   POA)   CHAIN=arbitrum; HV=0x34aa1bD79a3A5eb5d2B208eb4f091ccF6B1081d5; GAS=4000000; ORGFILE=poa ;;
   *) echo "unknown ORG $ORG"; exit 1 ;;
 esac
+MINUTES=$(migration_vote_minutes "$CHAIN" "$HV" 15 "${4:-${MINUTES:-}}")
 
 JSON="script/accessv2/out/${ORGFILE}.${KIND}.${INDEX}.json"
 [ -f "$JSON" ] || { echo "❌ $JSON not found — run GenerateBatches first"; exit 1; }
@@ -41,11 +49,11 @@ JSON="script/accessv2/out/${ORGFILE}.${KIND}.${INDEX}.json"
 echo "══ [$ORG] $KIND.$INDEX on $CHAIN (window ${MINUTES}m, announce gas $GAS)"
 
 # 1. CREATE — capture the proposal id from the helper's output.
+BEFORE=$(cast block-number --rpc-url "$CHAIN")
 CREATE_OUT=$(ORG=$ORG KIND=$KIND INDEX=$INDEX MINUTES=$MINUTES FOUNDRY_PROFILE=production \
   forge script script/accessv2/MigrateOrgToAuthority.s.sol:CreateMigrationProposal \
   --rpc-url $CHAIN --broadcast --slow --sender $SENDER 2>&1)
-echo "$CREATE_OUT" | grep -E "CREATED proposal" || { echo "$CREATE_OUT" | tail -15; echo "❌ create failed"; exit 1; }
-ID=$(echo "$CREATE_OUT" | grep -oE "CREATED proposal #[0-9]+" | grep -oE "[0-9]+$")
+ID=$(echo "$CREATE_OUT" | python3 script/accessv2/tools/verify-execution.py --created-id "$CHAIN" "$HV" "$SENDER" "$BEFORE")
 echo "   proposal id: $ID"
 
 # 2. VOTE (option 0, weight 100) from the operator key.
@@ -54,22 +62,15 @@ ORG=$ORG ID=$ID FOUNDRY_PROFILE=production \
   --rpc-url $CHAIN --broadcast --slow --sender $SENDER > /dev/null 2>&1 \
   && echo "   voted ✓" || { echo "❌ vote failed"; exit 1; }
 
-[ "$ORG" = "KUBI" ] && echo "   ⚠️  KUBI quorum=2: have the SECOND voter vote on proposal #$ID within the next ${MINUTES} minutes."
+echo "Have eligible voters meet the organization's configured quorum and support threshold on #$ID in the next ${MINUTES} minutes."
 
-# 3. WAIT out the vote window (+45s buffer for block timestamps).
-WAIT=$(( MINUTES * 60 + 45 ))
-echo "   waiting ${WAIT}s for the vote window to close..."
-sleep $WAIT
+# 3. Wait for this proposal's execution window on-chain.
+wait_for_migration_execution "$CHAIN" "$HV" "$ID"
 
 # 4. ANNOUNCE with the explicit gas limit (try/catch defeats estimation).
 TX=$(cast send $HV 'announceWinner(uint256)' $ID --gas-limit $GAS --rpc-url $CHAIN \
   --private-key "$KEY" --json | python3 -c "import json,sys; print(json.load(sys.stdin)['transactionHash'])")
 echo "   announced: $TX"
 
-# 5. VERIFY: tx succeeded AND no ProposalExecutionFailed (a swallowed batch = burned proposal).
-cast receipt "$TX" --rpc-url $CHAIN --json | python3 -c "
-import json,sys
-r=json.load(sys.stdin)
-ok = r['status']=='0x1' and all(l['topics'][0]!='$PEF_TOPIC' for l in r['logs'])
-print('   ✅ EXECUTED — safe to run the next proposal' if ok else '   ❌ BATCH FAILED (swallowed) — STOP. Do not proceed; this proposal is burned. Diagnose, then re-create it.')
-exit(0 if ok else 1)"
+verify_execution "$TX" "$ID" "$JSON"
+echo "Executor receipt verified for proposal #$ID"

@@ -4,7 +4,6 @@ pragma solidity ^0.8.24;
 import {PackedUserOperation} from "../interfaces/PackedUserOperation.sol";
 import {PaymasterHubErrors} from "./PaymasterHubErrors.sol";
 import {PaymasterCalldataLib} from "./PaymasterCalldataLib.sol";
-import {PaymasterGraceLib} from "./PaymasterGraceLib.sol";
 
 /**
  * @title PaymasterSponsorshipLib
@@ -52,34 +51,7 @@ library PaymasterSponsorshipLib {
         bool distributionPaused;
     }
 
-    struct OrgConfig {
-        uint256 adminHatId;
-        uint256 operatorHatId;
-        bool paused;
-        uint40 registeredAt;
-        bool bannedFromSolidarity;
-    }
-
-    struct OrgFinancials {
-        uint128 deposited;
-        uint128 spent;
-        uint128 solidarityUsedThisPeriod;
-        uint32 periodStart;
-    }
-
-    struct GracePeriodConfig {
-        uint32 initialGraceDays;
-        uint128 maxSpendDuringGrace;
-        uint128 minDepositRequired;
-    }
-
-    // ============ ERC-7201 slots (identical derivations to PaymasterHub) ============
-    bytes32 private constant ORGS_STORAGE_LOCATION =
-        keccak256(abi.encode(uint256(keccak256("poa.paymasterhub.orgs")) - 1));
-    bytes32 private constant FINANCIALS_STORAGE_LOCATION =
-        keccak256(abi.encode(uint256(keccak256("poa.paymasterhub.financials")) - 1));
-    bytes32 private constant GRACEPERIOD_STORAGE_LOCATION =
-        keccak256(abi.encode(uint256(keccak256("poa.paymasterhub.graceperiod")) - 1));
+    // Storage locations shared with PaymasterHub.
     bytes32 private constant SOLIDARITY_STORAGE_LOCATION =
         keccak256(abi.encode(uint256(keccak256("poa.paymasterhub.solidarity")) - 1));
     bytes32 private constant ONBOARDING_STORAGE_LOCATION =
@@ -93,27 +65,6 @@ library PaymasterSponsorshipLib {
 
     function _getSolidarityStorage() private pure returns (SolidarityFund storage $) {
         bytes32 slot = SOLIDARITY_STORAGE_LOCATION;
-        assembly {
-            $.slot := slot
-        }
-    }
-
-    function _getOrgsStorage() private pure returns (mapping(bytes32 => OrgConfig) storage $) {
-        bytes32 slot = ORGS_STORAGE_LOCATION;
-        assembly {
-            $.slot := slot
-        }
-    }
-
-    function _getFinancialsStorage() private pure returns (mapping(bytes32 => OrgFinancials) storage $) {
-        bytes32 slot = FINANCIALS_STORAGE_LOCATION;
-        assembly {
-            $.slot := slot
-        }
-    }
-
-    function _getGracePeriodStorage() private pure returns (GracePeriodConfig storage $) {
-        bytes32 slot = GRACEPERIOD_STORAGE_LOCATION;
         assembly {
             $.slot := slot
         }
@@ -181,13 +132,8 @@ library PaymasterSponsorshipLib {
         // Check gas cost limit
         if (maxCost > onboarding.maxGasPerCreation) revert PaymasterHubErrors.GasTooHigh();
 
-        // Check per-account lifetime limit. Unlike the daily counter, this is NOT refunded in postOp on failure:
-        // a failed onboarding op still charges the solidarity fund (updateOnboardingUsage deducts actualGasCost
-        // regardless of success), so every solidarity-charging attempt must consume the cap — otherwise repeated
-        // failing ops would drain the fund while keeping the count at zero. (Validation state only persists when the
-        // op is actually included on-chain, at which point postOp always runs and charges, so count and spend stay
-        // in lockstep.) maxOnboardingsPerAccount == 0 means unlimited; in that mode we skip counting entirely to avoid
-        // uint8 overflow on heavy senders and to keep already-deployed hubs (where the appended field reads 0) working.
+        // Every included onboarding attempt consumes the per-account lifetime allowance,
+        // including failed calls. Zero preserves unlimited onboarding for legacy config.
         if (onboarding.maxOnboardingsPerAccount != 0) {
             mapping(address => uint8) storage counts = _getOnboardingCountsStorage();
             if (counts[account] >= onboarding.maxOnboardingsPerAccount) {
@@ -209,6 +155,7 @@ library PaymasterSponsorshipLib {
 
         // Check solidarity fund has sufficient balance
         if (solidarity.balance < maxCost) revert PaymasterHubErrors.InsufficientFunds();
+        solidarity.balance -= uint128(maxCost);
 
         // Subject key for onboarding is based on the account address (natural nonce)
         subjectKey = keccak256(abi.encodePacked(SUBJECT_TYPE_POA_ONBOARDING, bytes20(account)));
@@ -273,6 +220,7 @@ library PaymasterSponsorshipLib {
 
         // Check solidarity fund has sufficient balance
         if (solidarity.balance < maxCost) revert PaymasterHubErrors.InsufficientFunds();
+        solidarity.balance -= uint128(maxCost);
 
         // Subject key based on account address
         subjectKey = keccak256(abi.encodePacked(SUBJECT_TYPE_ORG_DEPLOY, bytes20(account)));
@@ -286,10 +234,10 @@ library PaymasterSponsorshipLib {
         if (!valid) revert PaymasterHubErrors.InvalidOrgDeployRequest();
     }
 
-    // ============ postOp settlement (moved verbatim from PaymasterHub) ============
+    // ============ PostOp rebates ============
 
-    /// @notice Update onboarding usage and deduct from solidarity fund (postOp).
-    function updateOnboardingUsage(uint256 actualGasCost, bool countAsCreation) external {
+    /// @notice Update onboarding usage and return the bounded rebate to solidarity.
+    function updateOnboardingUsage(uint256 actualGasCost, uint256 rebate, bool countAsCreation) external {
         SolidarityFund storage solidarity = _getSolidarityStorage();
 
         if (countAsCreation) {
@@ -302,13 +250,14 @@ library PaymasterSponsorshipLib {
             }
         }
 
-        // Deduct from solidarity fund (validated during validateOnboardingEligibility)
-        if (solidarity.balance < actualGasCost) revert PaymasterHubErrors.InsufficientFunds();
-        solidarity.balance -= uint128(actualGasCost);
+        uint256 room = type(uint128).max - solidarity.balance;
+        solidarity.balance += uint128(rebate < room ? rebate : room);
     }
 
-    /// @notice Update org deploy usage and deduct from solidarity fund (postOp).
-    function updateOrgDeployUsage(address sender, uint256 actualGasCost, bool countAsDeployment) external {
+    /// @notice Update org deploy usage and return the bounded rebate to solidarity.
+    function updateOrgDeployUsage(address sender, uint256 actualGasCost, uint256 rebate, bool countAsDeployment)
+        external
+    {
         SolidarityFund storage solidarity = _getSolidarityStorage();
 
         if (countAsDeployment) {
@@ -327,114 +276,7 @@ library PaymasterSponsorshipLib {
             }
         }
 
-        // Deduct from solidarity fund (validated during validateOrgDeployEligibility)
-        if (solidarity.balance < actualGasCost) revert PaymasterHubErrors.InsufficientFunds();
-        solidarity.balance -= uint128(actualGasCost);
-    }
-
-    /// @notice Settle an org-billed op in postOp: unreserve, split cost between org deposits and the
-    ///         solidarity fund (tier/grace rules), collect the solidarity fee. Moved verbatim from
-    ///         PaymasterHub._updateOrgFinancials.
-    function updateOrgFinancials(bytes32 orgId, uint256 actualGasCost, uint256 reservedOrgBalance) external {
-        mapping(bytes32 => OrgConfig) storage orgs = _getOrgsStorage();
-        mapping(bytes32 => OrgFinancials) storage financials = _getFinancialsStorage();
-
-        OrgConfig storage config = orgs[orgId];
-        OrgFinancials storage org = financials[orgId];
-        GracePeriodConfig storage grace = _getGracePeriodStorage();
-        SolidarityFund storage solidarity = _getSolidarityStorage();
-
-        // Unreserve the org deposit amount that was reserved during validation
-        org.spent -= uint128(reservedOrgBalance);
-
-        // Calculate 1% solidarity fee (always collected, even when distribution is paused)
-        uint256 solidarityFee = (actualGasCost * uint256(solidarity.feePercentageBps)) / 10000;
-
-        // If distribution is paused, pay 100% from org deposits, still collect fee
-        if (solidarity.distributionPaused) {
-            org.spent += uint128(actualGasCost + solidarityFee);
-            solidarity.balance += uint128(solidarityFee);
-            emit PaymasterHubErrors.SolidarityFeeCollected(orgId, solidarityFee);
-            return;
-        }
-
-        // Check if in initial grace period
-        bool inInitialGrace = PaymasterGraceLib.isInGracePeriod(config.registeredAt, grace.initialGraceDays);
-
-        // Determine how much comes from org's deposits vs solidarity
-        uint256 fromDeposits = 0;
-        uint256 fromSolidarity = 0;
-        uint256 solidarityLiquidity = solidarity.balance;
-
-        // Calculate deposit available (after unreserving)
-        uint256 depositAvailable = org.deposited > org.spent ? org.deposited - org.spent : 0;
-
-        if (inInitialGrace && depositAvailable < grace.minDepositRequired) {
-            // Grace subsidy: unfunded orgs get 100% from solidarity, no fee.
-            if (solidarityLiquidity < actualGasCost) revert PaymasterHubErrors.InsufficientFunds();
-            fromSolidarity = actualGasCost;
-            solidarityFee = 0;
-        } else {
-            // Tier-based split: funded grace orgs AND all post-grace orgs.
-            // Fee is collected from deposits — not circular since org is self-funding.
-
-            // Match allowance based on CURRENT BALANCE, not lifetime deposits
-            uint256 matchAllowance =
-                PaymasterGraceLib.calculateMatchAllowance(depositAvailable, grace.minDepositRequired);
-            uint256 solidarityRemaining =
-                matchAllowance > org.solidarityUsedThisPeriod ? matchAllowance - org.solidarityUsedThisPeriod : 0;
-            if (solidarityRemaining > solidarityLiquidity) {
-                solidarityRemaining = solidarityLiquidity;
-            }
-
-            uint256 halfCost = actualGasCost / 2;
-
-            // Try 50/50 split
-            fromDeposits = halfCost < depositAvailable ? halfCost : depositAvailable;
-            fromSolidarity = halfCost < solidarityRemaining ? halfCost : solidarityRemaining;
-
-            // If one pool is short, try to make up from the other
-            uint256 covered = fromDeposits + fromSolidarity;
-            if (covered < actualGasCost) {
-                uint256 shortfall = actualGasCost - covered;
-
-                // Try deposits first
-                uint256 depositExtra = depositAvailable - fromDeposits;
-                if (depositExtra > 0) {
-                    uint256 additional = shortfall < depositExtra ? shortfall : depositExtra;
-                    fromDeposits += additional;
-                    shortfall -= additional;
-                }
-
-                // Then try solidarity
-                if (shortfall > 0) {
-                    uint256 solidarityExtra = solidarityRemaining - fromSolidarity;
-                    if (solidarityExtra > 0) {
-                        uint256 additional = shortfall < solidarityExtra ? shortfall : solidarityExtra;
-                        fromSolidarity += additional;
-                        shortfall -= additional;
-                    }
-                }
-
-                // If still can't cover, revert
-                if (shortfall > 0) {
-                    revert PaymasterHubErrors.InsufficientFunds();
-                }
-            }
-        }
-
-        // Update org spending (include solidarity fee so it is deducted from org balance)
-        org.spent += uint128(fromDeposits + solidarityFee);
-        org.solidarityUsedThisPeriod += uint128(fromSolidarity);
-
-        // Update solidarity fund
-        solidarity.balance -= uint128(fromSolidarity);
-        solidarity.balance += uint128(solidarityFee);
-
-        if (solidarityFee > 0) {
-            emit PaymasterHubErrors.SolidarityFeeCollected(orgId, solidarityFee);
-        }
-
-        emit PaymasterHubErrors.OrgSpendingRecorded(orgId, fromDeposits, fromSolidarity, solidarityFee);
+        uint256 room = type(uint128).max - solidarity.balance;
+        solidarity.balance += uint128(rebate < room ? rebate : room);
     }
 }

@@ -1,5 +1,9 @@
 # HybridVoting: Community-Owned Governance for Perpetual Organizations
 
+## Deploying the current binding policy
+
+Binding proposals use the organization’s MembershipAuthority, stable class-subject bindings and token checkpoints from the previous block. Restricted and equal-weight polls are for signaling. A policy change affecting a binding proposal’s class subjects requires a fresh proposal and new votes. Existing installations must prepare their electorate before switching the voting beacon. [Voting cutover procedure](../script/upgrades/VOTING-CUTOVER.md)
+
 ## Philosophy: Beyond "One Token, One Vote"
 
 Traditional governance systems force a false choice: either pure democracy (one person, one vote) where contribution goes unrewarded, or plutocracy (one token, one vote) where capital dominates labor. Neither reflects how real communities make decisions.
@@ -133,10 +137,10 @@ Only authorized creators (those wearing a creator hat, or the Executor) can crea
 function createProposal(
     bytes calldata title,
     bytes32 descriptionHash,
-    uint32 minutesDuration,    // 10 min - 30 days
+    uint32 minutesDuration,    // 10 minutes to 30 days. Binding ballots also meet the org’s configured minimum.
     uint8 numOptions,          // Up to 50 options
     IExecutor.Call[][] calldata batches,  // On-chain actions per option
-    uint256[] calldata hatIds  // Optional: restrict to specific roles
+    uint256[] calldata hatIds  // Optional electorate restriction for nonbinding polls only
 ) external onlyCreator whenNotPaused
 ```
 
@@ -179,7 +183,9 @@ Her voting power in each class is allocated proportionally. If she has 100 raw p
 
 ### 3. Winner Determination
 
-After the voting period ends, anyone can call `announceWinner`:
+Anyone can call `announceWinner` after voting closes. The proposer chooses the voting duration. Through its Executor, the organization can call `setBindingTiming(minimumVoteMinutes, reviewDelaySeconds, executionWindowSeconds)` on this governor. All three settings start at zero. With those settings, the governor accepts a ten-minute binding vote, permits execution as soon as the vote closes and imposes no execution deadline. A nonzero execution window starts when execution first becomes possible.
+
+Each binding proposal records its own `executableAfter` and `expiresAt` in `proposalPolicy(id)`. An expiry of zero means the approval has no time limit. Changing the organization’s settings affects future ballots. A target-side timelock applies its own schedule.
 
 ```solidity
 function announceWinner(uint256 id) external returns (uint256 winner, bool valid)
@@ -191,7 +197,7 @@ The algorithm:
    ```solidity
    for (uint256 cls; cls < numClasses; ++cls) {
        if (totalsRaw[cls] > 0) {
-           uint256 classContribution = (perOptionPerClassRaw[opt][cls] * slices[cls]) / totalsRaw[cls];
+           uint256 classContribution = (perOptionPerClassRaw[opt][cls] * slices[cls] * N_SLICE_PRECISION) / totalsRaw[cls];
            score += classContribution;
        }
    }
@@ -204,7 +210,8 @@ The algorithm:
 4. **Sum across classes:** Each option's final score is the sum of its weighted contributions from all classes.
 
 5. **Apply quorum and margin:**
-   - Winner's score must meet the quorum percentage
+   - Weighted support must reach the organization’s snapshotted threshold, from 1% to 100%. A class with no turnout contributes zero to the combined score.
+   - Distinct participating addresses must meet the snapshotted quorum. A stored quorum of zero still requires a vote with positive power for an action to pass. The final option on a binding ballot is an empty rejection option.
    - Winner must strictly exceed second place (no ties)
 
 ### 4. Execution
@@ -217,10 +224,7 @@ if (valid && batch.length > 0) {
 }
 ```
 
-The Executor enforces:
-- Target must be on the allowlist
-- Maximum 20 calls per batch
-- Cannot call itself (no recursion attacks)
+Only the configured governor can submit a batch to the executor. A batch contains at most 20 calls and reverts atomically if a checked action fails. A small set of explicit self-call selectors supports governance rotation, pause and checked calls. For an external protocol, make the scheduled target, calldata, funding, return policy and state readbacks part of the reviewed proposal.
 
 ---
 
@@ -290,13 +294,13 @@ classes[1] = ClassConfig({
     hatIds: []
 });
 
-// Plus: 75% quorum requirement
-quorumPct: 75
+// Required weighted support for this organization
+thresholdPct: 75
 ```
 
 Major changes require both broad democratic support AND buy-in from contributors. Neither group can impose on the other.
 
-### Scenario 4: Restricted Technical Decision
+### Scenario 4: Restricted technical poll
 
 **Setup:** Only developers should vote on code architecture.
 
@@ -309,12 +313,12 @@ createProposal(
     descHash,
     1440,  // 24 hours
     3,     // Three technical options
-    batches,
+    new IExecutor.Call[][](3),  // All options have empty call batches
     hatIds  // RESTRICTED: only developers can vote
 );
 ```
 
-The `restricted` flag + `pollHatIds` ensure only qualified voices participate.
+The selected developers can express a preference. A subsequent proposal that changes protocol state must use the authorized electorate.
 
 ---
 
@@ -331,7 +335,7 @@ struct Layout {
     IExecutor executor;
     mapping(address => bool) allowedTarget;
     uint256[] creatorHatIds;
-    uint8 quorumPct;
+    uint8 thresholdPct;
     ClassConfig[] classes;
     Proposal[] _proposals;
     bool _paused;
@@ -384,7 +388,7 @@ function pickWinnerNSlices(
     uint256[][] memory perOptionPerClassRaw,
     uint256[] memory totalsRaw,
     uint8[] memory slices,
-    uint8 quorumPct,
+    uint8 thresholdPct,
     bool strict
 ) internal pure returns (uint256 win, bool ok, uint256 hi, uint256 second) {
     for (uint256 opt; opt < numOptions; ++opt) {
@@ -393,7 +397,7 @@ function pickWinnerNSlices(
             if (totalsRaw[cls] > 0) {
                 // Proportional share of this class's slice
                 uint256 classContribution =
-                    (perOptionPerClassRaw[opt][cls] * slices[cls]) / totalsRaw[cls];
+                    (perOptionPerClassRaw[opt][cls] * slices[cls] * N_SLICE_PRECISION) / totalsRaw[cls];
                 score += classContribution;
             }
         }
@@ -407,10 +411,10 @@ function pickWinnerNSlices(
         }
     }
 
-    // Validate quorum and margin
-    bool quorumMet = hi >= quorumPct;
+    // The governor checks voter headcount separately.
+    bool supportMet = hi >= uint256(thresholdPct) * N_SLICE_PRECISION;
     bool meetsMargin = strict ? (hi > second) : (hi >= second);
-    ok = quorumMet && meetsMargin;
+    ok = supportMet && meetsMargin;
 }
 ```
 
@@ -435,7 +439,7 @@ All governance actions flow through the Executor contract:
 
 1. HybridVoting determines the winning option
 2. If that option has associated calls, Executor processes them
-3. Executor validates targets against an allowlist
+3. Executor authenticates the governor, limits self-calls and checks outbound call results
 4. Successful execution emits events for indexing
 
 This separation ensures the voting logic remains pure while the Executor handles the messy reality of on-chain actions.
@@ -446,7 +450,7 @@ HybridVoting leans heavily on Hats for access control:
 
 - **Creator Hats:** Who can propose new votes
 - **Class Hats:** Who can vote in each class
-- **Poll Hats:** Optional per-proposal restrictions
+- **Poll Hats:** Optional electorate restrictions on nonbinding polls
 
 Hats enables dynamic, attestation-based roles without redeploying contracts.
 
@@ -457,7 +461,7 @@ Hats enables dynamic, attestation-based roles without redeploying contracts.
 ### Protections Built In
 
 1. **Snapshot Isolation:** Class configs frozen at proposal creation
-2. **Target Allowlisting:** Only pre-approved contracts can be called
+2. **Target authority:** A winning binding proposal can call external contracts as the executor. A protocol that delegates administration should govern the role and verify the resulting state at the target.
 3. **Reentrancy Guard:** Vote accumulation is protected
 4. **Pausability:** Emergency brake via Executor
 5. **Quorum + Margin:** Prevents low-turnout hijacking
@@ -473,16 +477,11 @@ Hats enables dynamic, attestation-based roles without redeploying contracts.
 | Mid-vote manipulation | Class configuration snapshots |
 | Zero-weight Sybils | A voter with no power in any class is rejected (`Unauthorized`) — cannot pad turnout/quorum |
 
-### ERC20_BAL weight is read **live** — safe-configuration requirements
+### Token weight on binding proposals
 
-⚠️ **Important nuance.** "Snapshot Isolation" above freezes the *class configuration* (strategy, slice, asset, hat gating) at proposal creation — it does **not** snapshot token *balances*. An `ERC20_BAL` class reads `IERC20(asset).balanceOf(voter)` at the moment `vote()` is called, not a `getPastVotes` checkpoint. This is intentional and safe **only when the org is configured as follows**:
+Binding `ERC20_BAL` classes require a compatible block-number voting clock and historical `getPastVotes`. The proposal uses the previous block for every voter. Minting or transferring after that checkpoint cannot increase voting weight on that ballot. Nonbinding polls can still use their configured live balance strategy. Govern issuance limits and who may grant membership because these determine future ballots.
 
-1. **Use the soulbound ParticipationToken as the `ERC20_BAL` asset.** PT's `transfer`/`transferFrom`/`approve`/`delegate` all revert, so the classic *transfer-and-revote* / flash-loan inflation is structurally impossible — the same tokens cannot be moved between addresses to be counted twice within one proposal.
-2. **Keep PT mint authority narrow.** Because weight is live, anyone who can mint PT mid-proposal can raise their own vote weight. Mint is gated to the TaskManager / EducationHub / approvers, and an approver **cannot self-approve** their own token request. Do **not** grant broad project `SELF_REVIEW` (which lets a contributor self-complete tasks and mint themselves PT) to members you would not trust to inflate a vote. Use designated project leads and fixed project budgets.
-
-🚫 **Do not** configure an `ERC20_BAL` class over a freely **transferable** ERC20 unless that token is checkpoint-based and you have added an explicit `getPastVotes` snapshot — with a plain transferable token, live `balanceOf` allows transfer-and-revote across colluding hat-wearers.
-
-These boundaries are proven by `test/HybridVotingSafeConfig.t.sol`: soulbound transfers revert, unprivileged actors cannot self-mint, a decided outcome cannot be flipped without mint authority, and a 128k-call fuzzing invariant shows unprivileged voting/transfer/mint activity never changes PT supply or voter balances. The same file's `test_Boundary_MintAuthorityIsTheLever` demonstrates, executably, the inflation that an *unsafe* config (broad mint authority) would expose.
+Existing executable proposals require resubmission after upgrading to this policy. Use the deployment handoff guide to verify genesis, custody, target postconditions and the actual role transfer. [Protocol governance handoff](../script/deploy/PROTOCOL-HANDOFF.md)
 
 ---
 
@@ -494,7 +493,7 @@ These boundaries are proven by `test/HybridVotingSafeConfig.t.sol`: soulbound tr
 | MAX_CALLS | 20 | Execution batch size |
 | MAX_CLASSES | 8 | Voting constituency limit |
 | MAX_DURATION | 43,200 min | 30 day voting window |
-| MIN_DURATION | 10 min | Minimum voting window (enforced) |
+| Minimum duration | 10 min | An org can raise the minimum for binding proposals. |
 
 ---
 

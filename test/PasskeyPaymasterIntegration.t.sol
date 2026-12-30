@@ -77,8 +77,8 @@ contract PasskeyPaymasterIntegrationTest is Test {
 
     // Test credentials (not real cryptographic keys - structure testing only)
     bytes32 constant CREDENTIAL_ID = keccak256("test_credential_1");
-    bytes32 constant PUB_KEY_X = 0x1234567890abcdef1234567890abcdef1234567890abcdef1234567890abcdef;
-    bytes32 constant PUB_KEY_Y = 0xfedcba0987654321fedcba0987654321fedcba0987654321fedcba0987654321;
+    bytes32 constant PUB_KEY_X = 0x6b17d1f2e12c4247f8bce6e563a440f277037d812deb33a0f4a13945d898c296;
+    bytes32 constant PUB_KEY_Y = 0x4fe342e2fe1a7f9b8ee7eb4a7c0f9e162bce33576b315ececbb6406837bf51f5;
 
     // PaymasterHub constants
     uint8 constant PAYMASTER_DATA_VERSION = 1;
@@ -189,6 +189,9 @@ contract PasskeyPaymasterIntegrationTest is Test {
         vm.prank(orgAdmin);
         hub.setBudget(ORG_ID, subjectKey, 1 ether, 1 days);
     }
+
+    // With this fixture's 100,000 callback gas, 500,000 call gas and 1 wei/gas.
+    uint256 constant SETTLEMENT_OVERHEAD_WEI = 100_000 + 10_000 + (500_000 + 100_000) / 10;
 
     function _buildPaymasterData(bytes32 orgId, uint8 subjectType, bytes32 subjectId, uint32 ruleId)
         internal
@@ -1686,7 +1689,9 @@ contract PasskeyPaymasterIntegrationTest is Test {
 
         // After postOp, reservation replaced with actual cost
         PaymasterHub.Budget memory budgetAfter = hub.getBudget(ORG_ID, subjectKey);
-        assertEq(budgetAfter.usedInEpoch, gasCost, "Budget usage should reflect actual gas cost");
+        assertEq(
+            budgetAfter.usedInEpoch, gasCost + SETTLEMENT_OVERHEAD_WEI, "Budget includes callback and penalty allowance"
+        );
     }
 
     /*══════════════════════════════════════════════════════════════════════
@@ -1778,8 +1783,8 @@ contract PasskeyPaymasterIntegrationTest is Test {
                     POSTOP FALLBACK TEST (C-2)
     ══════════════════════════════════════════════════════════════════════*/
 
-    /// @notice postOpReverted mode charges 100% from deposits and doesn't revert
-    function testPostOp_PostOpReverted_FallbackChargesDeposits() public {
+    /// @notice A skipped settlement retains the original prefund and adds no fee
+    function testPostOp_PostOpRevertedRetainsPrefund() public {
         // Warp past the default 90-day grace period so the fee applies
         vm.warp(block.timestamp + 91 days);
 
@@ -1808,14 +1813,8 @@ contract PasskeyPaymasterIntegrationTest is Test {
         vm.prank(address(entryPoint));
         hub.postOp(IPaymaster.PostOpMode.postOpReverted, context, gasCost, 1);
 
-        // Verify org was charged actual cost + fee from deposits
         PaymasterHub.OrgFinancials memory finAfter = hub.getOrgFinancials(ORG_ID);
-        PaymasterHub.SolidarityFund memory sol = hub.getSolidarityFund();
-
-        uint256 fee = (gasCost * uint256(sol.feePercentageBps)) / 10000;
-        assertEq(
-            uint256(finAfter.spent) - uint256(finBefore.spent), gasCost + fee, "Org should be charged actual + fee"
-        );
+        assertEq(uint256(finAfter.spent) - finBefore.spent, 0.01 ether, "Retain the full validation debit");
     }
 
     /*══════════════════════════════════════════════════════════════════════
@@ -1910,7 +1909,7 @@ contract PasskeyPaymasterIntegrationTest is Test {
         hub.postOp(IPaymaster.PostOpMode.opSucceeded, context, actualCost, 1);
 
         PaymasterHub.Budget memory after_ = hub.getBudget(ORG_ID, subjectKey);
-        assertEq(after_.usedInEpoch, actualCost, "Budget should hold actual cost, not reservation");
+        assertEq(after_.usedInEpoch, actualCost + SETTLEMENT_OVERHEAD_WEI, "Budget releases the unused prefund");
     }
 
     /// @notice postOp releases reservation so the next op can use the freed budget
@@ -1946,7 +1945,7 @@ contract PasskeyPaymasterIntegrationTest is Test {
 
         // Verify: budget should show reservation + prior actual
         PaymasterHub.Budget memory b = hub.getBudget(ORG_ID, subjectKey);
-        assertEq(b.usedInEpoch, 1000 + 0.01 ether, "Budget should reflect prior actual + new reservation");
+        assertEq(b.usedInEpoch, 1000 + SETTLEMENT_OVERHEAD_WEI + 0.01 ether, "Prior billed cost plus new reservation");
     }
 
     /// @notice Three ops progressively exhaust budget - third one fails
@@ -2107,7 +2106,7 @@ contract PasskeyPaymasterIntegrationTest is Test {
 
         // Budget should reflect actual cost
         PaymasterHub.Budget memory b = hub.getBudget(graceOrg, subjectKey);
-        assertEq(b.usedInEpoch, gasCost, "Budget should hold actual cost after fallback");
+        assertEq(b.usedInEpoch, 0.01 ether, "Skipped settlement retains the budget debit");
     }
 
     /// @notice Fallback increments solidarityUsedThisPeriod to bound repeated fallbacks
@@ -2147,7 +2146,7 @@ contract PasskeyPaymasterIntegrationTest is Test {
         bytes memory callData = _buildExecuteCalldata(address(mockTarget), 0, innerCall);
         PackedUserOperation memory userOp = _createUserOp(address(account), callData, paymasterAndData, "");
 
-        // 3 cycles of validate+fallback, each adds 25_000 to solidarityUsedThisPeriod
+        // 3 cycles of validate+fallback, each retains 30_000 of prefund
         for (uint256 i = 1; i <= 3; i++) {
             vm.prank(address(entryPoint));
             (bytes memory ctx,) = hub.validatePaymasterUserOp(userOp, bytes32(i), 30_000);
@@ -2156,7 +2155,7 @@ contract PasskeyPaymasterIntegrationTest is Test {
             hub.postOp(IPaymaster.PostOpMode.postOpReverted, ctx, 25_000, 1);
         }
 
-        // solidarityUsedThisPeriod is now 75_000. Next validate: 75_000 + 30_000 = 105_000 > 100_000
+        // solidarityUsedThisPeriod is now 90_000. A fourth 30_000 prefund exceeds the 100_000 limit
         vm.prank(address(entryPoint));
         vm.expectRevert(PaymasterHubErrors.GracePeriodSpendLimitReached.selector);
         hub.validatePaymasterUserOp(userOp, bytes32(uint256(4)), 30_000);
@@ -2202,9 +2201,10 @@ contract PasskeyPaymasterIntegrationTest is Test {
 
         PaymasterHub.OrgFinancials memory after_ = hub.getOrgFinancials(ORG_ID);
         PaymasterHub.SolidarityFund memory sol = hub.getSolidarityFund();
-        uint256 fee = (actualCost * uint256(sol.feePercentageBps)) / 10000;
+        uint256 billed = actualCost + SETTLEMENT_OVERHEAD_WEI;
+        uint256 fee = (billed * uint256(sol.feePercentageBps)) / 10000;
 
-        assertEq(after_.spent - before_.spent, actualCost + fee, "Final spent should be actual + fee, not maxCost");
+        assertEq(after_.spent - before_.spent, billed + fee, "Final spent matches the bounded charge and fee");
         assertTrue(after_.spent < mid.spent, "PostOp should have reduced spent from reservation level");
     }
 
@@ -2245,7 +2245,7 @@ contract PasskeyPaymasterIntegrationTest is Test {
 
         // Budget has actual cost in old epoch (not yet rolled)
         PaymasterHub.Budget memory b = hub.getBudget(ORG_ID, subjectKey);
-        assertEq(b.usedInEpoch, 50_000, "PostOp adjusts reservation to actual even after time passes");
+        assertEq(b.usedInEpoch, 50_000 + SETTLEMENT_OVERHEAD_WEI, "PostOp releases unused prefund after time passes");
 
         // Next validation triggers lazy epoch roll → budget resets
         vm.prank(address(entryPoint));
@@ -2357,14 +2357,14 @@ contract PasskeyPaymasterIntegrationTest is Test {
 
         // Budget should hold sum of actual costs
         PaymasterHub.Budget memory finalBudget = hub.getBudget(ORG_ID, subjectKey);
-        assertEq(finalBudget.usedInEpoch, 60_000, "Budget should hold sum of actual costs");
+        uint256 totalBilled = 60_000 + 3 * SETTLEMENT_OVERHEAD_WEI;
+        assertEq(finalBudget.usedInEpoch, totalBilled, "Budget matches all three bounded charges");
 
         // Org financials: spent should be actual costs + fees (not reservations)
         PaymasterHub.OrgFinancials memory finalFin = hub.getOrgFinancials(ORG_ID);
-        uint256 totalActual = 60_000;
         PaymasterHub.SolidarityFund memory sol = hub.getSolidarityFund();
-        uint256 totalFee = (10_000 + 20_000 + 30_000) * uint256(sol.feePercentageBps) / 10000;
-        assertEq(finalFin.spent - before_.spent, totalActual + totalFee, "Spent should be actual costs + fees");
+        uint256 totalFee = totalBilled * uint256(sol.feePercentageBps) / 10000;
+        assertEq(finalFin.spent - before_.spent, totalBilled + totalFee, "Spent matches all charges and fees");
 
         // Invariant: deposited >= spent
         assertTrue(finalFin.deposited >= finalFin.spent, "deposited >= spent must hold");
@@ -2433,7 +2433,7 @@ contract PasskeyPaymasterIntegrationTest is Test {
 
         // After validation, org.spent should have the reservation
         PaymasterHub.OrgFinancials memory fin = hub.getOrgFinancials(orderOrg);
-        assertEq(fin.spent, 0.002 ether, "Reservation applied after solidarity check");
+        assertEq(fin.spent, 0.001 ether, "Org reserves its half of the prefund");
     }
 
     /*══════════════════════════════════════════════════════════════════════
@@ -2557,8 +2557,9 @@ contract PasskeyPaymasterIntegrationTest is Test {
         PaymasterHub.OrgFinancials memory finAfter = hub.getOrgFinancials(splitOrg);
         PaymasterHub.SolidarityFund memory solAfter = hub.getSolidarityFund();
 
-        uint256 fee = (actualCost * uint256(solBefore.feePercentageBps)) / 10000;
-        uint256 halfCost = actualCost / 2;
+        uint256 billed = actualCost + SETTLEMENT_OVERHEAD_WEI;
+        uint256 fee = (billed * uint256(solBefore.feePercentageBps)) / 10000;
+        uint256 halfCost = billed / 2;
 
         // Org paid: half the cost (from deposits) + fee
         uint256 orgDelta = finAfter.spent - finBefore.spent;
@@ -2597,9 +2598,9 @@ contract PasskeyPaymasterIntegrationTest is Test {
         vm.prank(poaManager);
         hub.unpauseSolidarityDistribution();
 
-        // Deposit 0.005 ether - above minDeposit (0.003)
+        // Deposit 0.004 ether - above minDeposit (0.003)
         vm.prank(owner);
-        hub.depositForOrg{value: 0.005 ether}(bundleOrg);
+        hub.depositForOrg{value: 0.004 ether}(bundleOrg);
 
         PasskeyAccount account = _createPasskeyAccount();
         bytes32 subjectKey = keccak256(abi.encodePacked(uint8(0), bytes32(uint256(uint160(address(account))))));
@@ -2620,9 +2621,7 @@ contract PasskeyPaymasterIntegrationTest is Test {
         vm.prank(address(entryPoint));
         (bytes memory ctx1,) = hub.validatePaymasterUserOp(userOp, bytes32(uint256(1)), 0.004 ether);
 
-        // After op1 validation: org.spent = 0.004 ether (reservation), deposits = 0.005 ether
-        // depositAvailable for op2's solidarity check = 0.005 - 0.004 = 0.001 ether
-        // 0.001 ether < minDepositRequired (0.003 ether), so op2 should fail InsufficientDepositForSolidarity
+        // The organization reserved 0.002 ether. Its remaining 0.002 is below the 0.003 minimum.
         vm.prank(address(entryPoint));
         vm.expectRevert(PaymasterHubErrors.InsufficientDepositForSolidarity.selector);
         hub.validatePaymasterUserOp(userOp, bytes32(uint256(2)), 0.004 ether);
@@ -2741,7 +2740,7 @@ contract PasskeyPaymasterIntegrationTest is Test {
         hub.postOp(IPaymaster.PostOpMode.opSucceeded, context, actualCost, 1);
 
         PaymasterHub.SolidarityFund memory solAfter = hub.getSolidarityFund();
-        uint256 expectedFee = (actualCost * uint256(solBefore.feePercentageBps)) / 10000;
+        uint256 expectedFee = ((actualCost + SETTLEMENT_OVERHEAD_WEI) * uint256(solBefore.feePercentageBps)) / 10000;
 
         assertEq(solAfter.balance - solBefore.balance, expectedFee, "Fee collected even when distribution paused");
         assertTrue(expectedFee > 0, "Fee should be nonzero");

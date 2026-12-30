@@ -3,6 +3,7 @@ pragma solidity ^0.8.20;
 
 import "forge-std/Script.sol";
 import "forge-std/console.sol";
+import {ReviewedRelease} from "../helpers/ReviewedRelease.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 import {PoaManagerSatellite} from "../../src/crosschain/PoaManagerSatellite.sol";
 import {PoaManager} from "../../src/PoaManager.sol";
@@ -156,9 +157,6 @@ contract TriggerCrossChainInfraUpgrade is Script {
 
         console.log("\n=== Triggering Cross-Chain Infra Upgrades ===");
 
-        // 0.001 ETH per type per satellite (generous buffer)
-        uint256 feePerType = 0.001 ether;
-
         vm.startBroadcast(deployerKey);
 
         for (uint256 i = 0; i < INFRA_TYPES.length; i++) {
@@ -166,7 +164,7 @@ contract TriggerCrossChainInfraUpgrade is Script {
             address newImpl = dd.computeAddress(salt);
             require(newImpl.code.length > 0, "V2 impl not deployed");
 
-            hub.upgradeBeaconCrossChain{value: feePerType}(INFRA_TYPES[i], newImpl, "v2");
+            ReviewedRelease.upgrade(hub, INFRA_TYPES[i], newImpl, "v2");
             console.log("  Upgrade dispatched:", INFRA_TYPES[i], "->", newImpl);
         }
 

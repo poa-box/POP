@@ -17,6 +17,9 @@ Mock contracts to satisfy external dependencies of EducationHub
 ////////////////////////////////////////////////////////////*/
 
 contract MockPT is Test, IParticipationToken {
+    function issuanceLimits() external pure returns (uint256, uint256, uint256) {
+        return (type(uint256).max, type(uint256).max, 0);
+    }
     mapping(address => uint256) public override balanceOf;
     uint256 public override totalSupply;
     address public edu;
@@ -79,6 +82,8 @@ contract MockPT is Test, IParticipationToken {
             uint256[] memory memberHats = new uint256[](1);
             memberHats[0] = MEMBER_HAT;
             hub.initialize(address(token), executor);
+            vm.prank(executor);
+            hub.setCreatorRewardCap(type(uint128).max);
             MockModuleAuthority moduleAuthority = new MockModuleAuthority(address(hats), executor);
             moduleAuthority.setSubjects(AccessV2PermKeys.EDU_CREATE, creatorHats);
             moduleAuthority.setSubjects(AccessV2PermKeys.EDU_MEMBER, memberHats);

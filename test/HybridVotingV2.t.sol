@@ -203,50 +203,17 @@ contract HVV2MockERC20 is IERC20 {
             assertEq(hv.proposalQuorumOverride(0), 4);
         }
 
-        /* ─────────────────────────────────────────────────────────────────────────
-                  H-2: EXECUTABLE restricted poll CANNOT lower quorum (max enforced)
-           ───────────────────────────────────────────────────────────────────────── */
-
-        function testH2ExecutableRestrictedCannotLowerQuorum() public {
-            _setGlobalQuorum(3);
-            vm.prank(creator);
-            hv.createProposalV2(bytes("attack"), bytes32(0), 15, 2, _executableBatches(2), _pollHats(), 1, false);
-            uint256 id = hv.proposalsCount() - 1;
-
-            _vote(id, va, 0); // single voter
-            vm.warp(block.timestamp + 16 minutes);
-            (, bool valid) = hv.announceWinner(id);
-            assertFalse(valid, "override cannot lower quorum on executable proposal");
+        /// @notice Restricted electorates are limited to signaling polls on both entry points.
+        function testRestrictedBindingRejectedAcrossEntryPoints() public {
+            vm.startPrank(creator);
+            vm.expectRevert(VotingErrors.InvalidBindingBallot.selector);
+            hv.createProposal(bytes("Restricted"), bytes32(0), 1440, 2, _executableBatches(2), _pollHats());
+            vm.expectRevert(VotingErrors.InvalidBindingBallot.selector);
+            hv.createProposalV2(
+                bytes("Restricted V2"), bytes32(0), 1440, 2, _executableBatches(2), _pollHats(), 3, true
+            );
+            vm.stopPrank();
         }
-
-        function testH2ExecutableRestrictedRaisedQuorumMet() public {
-            _setGlobalQuorum(1);
-            vm.prank(creator);
-            hv.createProposalV2(bytes("raise"), bytes32(0), 15, 2, _executableBatches(2), _pollHats(), 3, false);
-            uint256 id = hv.proposalsCount() - 1;
-
-            _vote(id, va, 0);
-            _vote(id, vb, 0);
-            vm.warp(block.timestamp + 16 minutes);
-            (, bool valid) = hv.announceWinner(id);
-            assertFalse(valid, "2 voters < raised quorum 3");
-
-            // Fresh proposal with the third voter added meets the bar.
-            vm.prank(creator);
-            hv.createProposalV2(bytes("raise2"), bytes32(0), 15, 2, _executableBatches(2), _pollHats(), 3, false);
-            uint256 id2 = hv.proposalsCount() - 1;
-            _vote(id2, va, 0);
-            _vote(id2, vb, 0);
-            _vote(id2, vc, 0);
-            vm.warp(block.timestamp + 16 minutes);
-            (uint256 winner2, bool valid2) = hv.announceWinner(id2);
-            assertTrue(valid2, "3 voters == raised quorum 3");
-            assertEq(winner2, 0);
-        }
-
-        /* ─────────────────────────────────────────────────────────────────────────
-                    Signal (non-executable) poll MAY lower quorum
-           ───────────────────────────────────────────────────────────────────────── */
 
         function testSignalPollMayLowerQuorumAndPasses() public {
             _setGlobalQuorum(5);

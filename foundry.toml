@@ -11,7 +11,7 @@ bytecode_hash = "none"
 # osaka EVM enables P256 precompile at 0x100 for testing passkey signatures
 evm_version = "osaka"
 ignored_error_codes = ["unused-var"]
-fs_permissions = [{ access = "read-write", path = "./script/config/" }, { access = "read-write", path = "./script/e2e/" }, { access = "read-write", path = "./script/" }]
+fs_permissions = [{ access = "read", path = "./test/fixtures/" }, { access = "read-write", path = "./script/config/" }, { access = "read-write", path = "./script/e2e/" }, { access = "read-write", path = "./script/" }]
 extra_output_files = ["abi"]
 
 # Production: optimizer enabled for 37% smaller contracts

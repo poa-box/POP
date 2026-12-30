@@ -4,6 +4,8 @@ pragma solidity ^0.8.20;
 import "forge-std/Script.sol";
 import "forge-std/console.sol";
 import {PoaManager} from "../../src/PoaManager.sol";
+import {ProtocolCustody} from "../helpers/ProtocolCustody.sol";
+import {ProtocolTimelock} from "../../src/ProtocolTimelock.sol";
 import {PoaManagerHub} from "../../src/crosschain/PoaManagerHub.sol";
 
 /**
@@ -35,7 +37,16 @@ contract DeployHub is Script {
 
         // 2. Transfer PoaManager ownership to Hub
         PoaManager(poaManagerAddr).transferOwnership(address(hub));
-        console.log("PoaManager ownership transferred to Hub");
+        address controller = vm.envAddress("GOVERNANCE_TIMELOCK");
+        ProtocolCustody.verify(
+            controller,
+            vm.envAddress("GOVERNANCE_PROPOSER"),
+            vm.envAddress("GOVERNANCE_CANCELLER"),
+            vm.envUint("GOVERNANCE_DELAY"),
+            vm.envBytes32("GOVERNANCE_TIMELOCK_RUNTIME_HASH")
+        );
+        hub.transferOwnership(controller);
+        console.log("Hub ready for scheduled ownership acceptance:", controller);
 
         vm.stopBroadcast();
 

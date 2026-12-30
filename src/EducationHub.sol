@@ -18,6 +18,7 @@ import {AccessV2PermKeys} from "./libs/AccessV2PermKeys.sol";
 
 interface IParticipationToken is IERC20 {
     function mint(address to, uint256 amount) external;
+    function issuanceLimits() external view returns (uint256, uint256, uint256);
     function setEducationHub(address eh) external;
     function educationHub() external view returns (address);
 }
@@ -64,6 +65,7 @@ contract EducationHub is Initializable, ContextUpgradeable, ReentrancyGuardUpgra
         address configAdmin;
         // Required MembershipAuthority; zero means an inactive, unmigrated module.
         address membershipAuthority;
+        uint128 creatorRewardCap;
     }
 
     bytes32 private constant _STORAGE_SLOT = keccak256("poa.educationhub.storage");
@@ -178,13 +180,36 @@ contract EducationHub is Initializable, ContextUpgradeable, ReentrancyGuardUpgra
     }
 
     /*────────── Module CRUD ────────*/
+    event CreatorRewardCapSet(uint128 cap);
+
+    /// @notice Maximum payout a curriculum creator may set without a governance vote.
+    function setCreatorRewardCap(uint128 cap) external onlyExecutor {
+        _layout().creatorRewardCap = cap;
+        emit CreatorRewardCapSet(cap);
+    }
+
+    function creatorRewardCap() external view returns (uint128) {
+        return _layout().creatorRewardCap;
+    }
+
+    function _checkReward(uint256 amount) private view {
+        Layout storage l = _layout();
+        (, uint256 delegatedCap,) = l.token.issuanceLimits();
+        if (
+            amount == 0 || amount > delegatedCap || amount > type(uint128).max
+                || (_msgSender() != l.executor && amount > l.creatorRewardCap)
+        ) {
+            revert InvalidPayout();
+        }
+    }
+
     function createModule(bytes calldata title, bytes32 contentHash, uint256 payout, uint8 correctAnswer)
         external
         onlyCreator
         whenNotPaused
     {
         ValidationLib.requireValidTitle(title);
-        if (payout == 0 || payout > type(uint128).max) revert InvalidPayout();
+        _checkReward(payout);
 
         Layout storage l = _layout();
         uint48 id = l.nextModuleId;
@@ -206,7 +231,7 @@ contract EducationHub is Initializable, ContextUpgradeable, ReentrancyGuardUpgra
         Layout storage l = _layout();
         Module storage m = _module(l, id);
         ValidationLib.requireValidTitle(newTitle);
-        if (newPayout == 0 || newPayout > type(uint128).max) revert InvalidPayout();
+        _checkReward(newPayout);
 
         m.payout = uint128(newPayout);
         emit ModuleUpdated(id, newTitle, newContentHash, newPayout);

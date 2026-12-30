@@ -99,28 +99,8 @@ contract Step1_DeployImplOnGnosis is Script {
 /// Usage: FOUNDRY_PROFILE=production forge script .../:Step2_UpgradeFromArbitrum \
 ///        --rpc-url arbitrum --broadcast --slow --optimizer-runs 1
 contract Step2_UpgradeFromArbitrum is Script {
-    function run() public {
-        uint256 deployerKey = vm.envOr("PRIVATE_KEY", vm.envUint("DEPLOYER_PRIVATE_KEY"));
-        address deployer = vm.addr(deployerKey);
-        PoaManagerHub hub = PoaManagerHub(payable(HUB));
-        DeterministicDeployer dd = DeterministicDeployer(DD);
-
-        require(hub.owner() == deployer, "Deployer must own Hub");
-        require(!hub.paused(), "Hub is paused");
-
-        bytes32 salt = dd.computeSalt("PaymasterHub", VERSION);
-        address predicted = dd.computeAddress(salt);
-
-        vm.startBroadcast(deployerKey);
-        if (predicted.code.length == 0) {
-            dd.deploy(salt, type(PaymasterHub).creationCode);
-            console.log("Deployed v19 on Arbitrum");
-        }
-        require(predicted.code.length <= 24576, "impl exceeds EIP-170 -- lower --optimizer-runs");
-        hub.upgradeBeaconCrossChain{value: HYPERLANE_FEE}("PaymasterHub", predicted, VERSION);
-        console.log("Beacon upgraded cross-chain to v19");
-        vm.stopBroadcast();
-        console.log("Wait ~5 min for Hyperlane relay. Then: Step3a (Gnosis), Step3b (Arbitrum), Step4_* (Lens).");
+    function run() public pure {
+        revert("Use the per-chain PaymasterHub liquidity migration");
     }
 }
 
@@ -262,6 +242,15 @@ abstract contract SimBase is Script {
         op.paymasterAndData = abi.encodePacked(pm, uint128(200_000), uint128(100_000), pmData);
     }
 
+    function _activateReviewedSnapshot(PaymasterHub pm) internal {
+        bytes32[] memory orgIds = vm.envBytes32("PAYMASTER_MIGRATION_ORGS", ",");
+        bytes32 digest = vm.envBytes32("PAYMASTER_MIGRATION_DIGEST");
+        vm.prank(pm.POA_MANAGER());
+        pm.initializeLiquidity(orgIds, digest);
+        (bool active, uint256 orgClaims, uint256 fundClaims, uint256 deposit) = pm.getLiquidity();
+        require(active && deposit >= orgClaims + fundClaims, "SIM: migration inactive or underbacked");
+    }
+
     function _eq(string memory a, string memory b) internal pure returns (bool) {
         return keccak256(bytes(a)) == keccak256(bytes(b));
     }
@@ -317,6 +306,8 @@ contract SimGnosis is SimBase {
         vm.prank(poa.owner());
         poa.upgradeBeacon("PaymasterHub", newImpl, VERSION);
         require(poa.getCurrentImplementationById(keccak256("PaymasterHub")) == newImpl, "SIM: beacon not upgraded");
+
+        _activateReviewedSnapshot(pm);
 
         // 2. Storage survived the upgrade.
         Snapshot memory post = _snap(GNOSIS_PAYMASTER, org, ruleTarget, ruleSel);
@@ -546,6 +537,8 @@ contract SimArbitrum is SimBase {
         vm.prank(HUB);
         poa.upgradeBeacon("PaymasterHub", newImpl, VERSION);
         require(poa.getCurrentImplementationById(keccak256("PaymasterHub")) == newImpl, "SIM: arb beacon not upgraded");
+
+        _activateReviewedSnapshot(pm);
 
         // 2. Storage survived.
         Snapshot memory post = _snap(ARB_PAYMASTER, POA_ORG, address(0), bytes4(0));

@@ -32,6 +32,8 @@ library PaymasterHubErrors {
 
     /// @notice Gas limit exceeds the org's configured gas cap
     error GasTooHigh();
+    error PostOpGasTooLow();
+    error PostOpGasTooHigh();
 
     /// @notice Sender is not eligible for the specified subject (hat or account)
     error Ineligible();

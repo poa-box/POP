@@ -6,7 +6,8 @@ import {MigrateOrgBase, IHVGov, HVAnnounce} from "./MigrateOrgToAuthority.s.sol"
 import {IMembershipAuthority} from "../../src/interfaces/IMembershipAuthority.sol";
 import {AccessV2Types} from "../../src/libs/AccessV2Types.sol";
 import {AccessV2PermKeys} from "../../src/libs/AccessV2PermKeys.sol";
-import {IExecutor} from "../../src/Executor.sol";
+import {Executor, IExecutor} from "../../src/Executor.sol";
+import {GovernorSchedule} from "../helpers/GovernorSchedule.sol";
 
 /*
  * ============================================================================
@@ -19,9 +20,8 @@ import {IExecutor} from "../../src/Executor.sol";
  * which carries the org's day-to-day perms; a future vote can attach perms to
  * the GROUP once and reach every title-holder through composition.
  *
- * ORDERING (load-bearing): this proposal is created alongside the cutover in
- * migrate-kubi.sh round 2 but must be ANNOUNCED strictly AFTER the cutover
- * executes. All four call families are pause-exempt, so a premature execution
+ * ORDERING (load-bearing): create and vote on this proposal after the cutover has executed.
+ * Its electorate snapshot must use the active authority. All four call families are pause-exempt, so a premature execution
  * would not revert — it would backdate seats (paused ⇒ acceptedAt=1) and drift
  * the subject counts the CutoverVerifier baked, burning the cutover proposal.
  * migrate-kubi.sh enforces cutover-then-roles announce order.
@@ -106,11 +106,14 @@ abstract contract KubiRolesBase is MigrateOrgBase {
         }
         require(creator != address(0), "no authority-side HV_CREATE holder among candidates");
 
-        IExecutor.Call[][] memory batches = new IExecutor.Call[][](1);
+        IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
         batches[0] = batch;
         id = IHVGov(s.hv).proposalsCount();
+        vm.roll(block.number + 1);
+        vm.warp(block.timestamp + 1);
+        uint32 duration = GovernorSchedule.voteMinutes(s.hv, VOTE_MINUTES);
         vm.prank(creator);
-        IHVGov(s.hv).createProposal(bytes(title), bytes32(0), VOTE_MINUTES, 1, batches, new uint256[](0));
+        IHVGov(s.hv).createProposal(bytes(title), bytes32(0), duration, 2, batches, new uint256[](0));
 
         uint8[] memory idxs = new uint8[](1);
         uint8[] memory wts = new uint8[](1);
@@ -125,11 +128,14 @@ abstract contract KubiRolesBase is MigrateOrgBase {
         }
         require(voted >= 2, "post-cutover quorum not reachable (fewer than 2 candidates could vote)");
 
-        vm.warp(vm.getBlockTimestamp() + uint256(VOTE_MINUTES) * 60 + 60);
+        (uint256 earliest,) = GovernorSchedule.executionWindow(s.hv, id);
+        vm.warp(earliest);
+        vm.recordLogs();
         uint256 g0 = gasleft();
-        (, bool valid) = HVAnnounce(s.hv).announceWinner{gas: 12_000_000}(id);
+        (uint256 winner, bool valid) = HVAnnounce(s.hv).announceWinner{gas: 12_000_000}(id);
         gasUsed = g0 - gasleft();
-        require(valid, "roles proposal did not reach a valid outcome (quorum?)");
+        require(valid && winner == 0, "roles action did not win");
+        _requireExecution(s.executor, id, batch.length);
         console.log(string.concat("  [gov] ", title, " proposal #"), id);
         console.log("        voters:", voted, "announceWinner gas:", gasUsed);
     }
@@ -137,7 +143,11 @@ abstract contract KubiRolesBase is MigrateOrgBase {
     /// @dev 13 calls (≤ Executor.MAX_CALLS_PER_BATCH 20): 10 createRole, 1 createGroup
     ///      (composes all 10 in one call), then the canonical seedRules+seedMemberships
     ///      pair for the 11 seats (11 ≤ SEED_CHUNK 20; rules land before memberships).
-    function _buildRolesBatch(address authority) internal pure returns (IExecutor.Call[] memory batch) {
+    function _buildRolesBatch(address authority, address executor)
+        internal
+        view
+        returns (IExecutor.Call[] memory batch)
+    {
         string[N_ROLES] memory titles = _titles();
         uint32[N_ROLES] memory caps = _caps();
         (uint256[N_SEATS] memory roleIdx, address[N_SEATS] memory who) = _seats();
@@ -161,6 +171,16 @@ abstract contract KubiRolesBase is MigrateOrgBase {
             data: abi.encodeCall(IMembershipAuthority.createGroup, ("Executives", bytes32(0), "", memberRoleIds))
         });
 
+        // New executors require a typed return assertion for calls returning a subject identifier.
+        (bool checked, bytes memory marker) = executor.staticcall(abi.encodeWithSignature("MAX_RETURN_BYTES()"));
+        if (checked && marker.length == 32 && abi.decode(marker, (uint256)) > 0) {
+            for (uint256 i; i <= N_ROLES; ++i) {
+                bytes memory checkedData = abi.encodeCall(
+                    Executor.checkedCall, (authority, batch[i].data, keccak256(abi.encode(_roleId(authority, i + 1))))
+                );
+                batch[i] = IExecutor.Call(executor, 0, checkedData);
+            }
+        }
         uint256[] memory subs = new uint256[](N_SEATS);
         address[] memory users = new address[](N_SEATS);
         AccessV2Types.RuleKind[] memory kinds = new AccessV2Types.RuleKind[](N_SEATS);
@@ -187,7 +207,7 @@ contract GenerateKubiRoles is KubiRolesBase {
     function run() external {
         OrgSpec memory s = _kubiSpec();
         address authority = _predictedAuthority(s);
-        IExecutor.Call[] memory batch = _buildRolesBatch(authority);
+        IExecutor.Call[] memory batch = _buildRolesBatch(authority, s.executor);
         _writeBatchJson(s, "roles", 1, batch, authority);
         console.log("kubi.roles.1.json written; calls:", batch.length);
         console.log("authority:", authority);
@@ -207,7 +227,7 @@ contract SimKubiRoles is KubiRolesBase {
         // localSeq must be untouched by the entire migration (adopted legacy ids only).
         require(!auth.getSubject(_roleId(authority, 1)).exists, "localSeq drifted: seq 1 already allocated");
 
-        IExecutor.Call[] memory batch = _buildRolesBatch(authority);
+        IExecutor.Call[] memory batch = _buildRolesBatch(authority, s.executor);
         (uint256 id, uint256 gasUsed) =
             _governPostCutover(s, authority, batch, "KUBI board roles setup", _loadCandidates(s.name));
         console.log("roles proposal executed, id:", id, "announceWinner gas:", gasUsed);

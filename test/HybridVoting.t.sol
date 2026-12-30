@@ -26,6 +26,16 @@ import {console2} from "forge-std/console2.sol";
 
 /* ───────────── Local lightweight mocks ───────────── */
 contract MockERC20 is IERC20 {
+    // This fixture keeps balances constant throughout a binding poll. The real checkpoint token
+    // and mint-after-snapshot behavior are covered by HybridVotingSafeConfigTest.
+    function clock() external view returns (uint48) {
+        return uint48(block.number);
+    }
+
+    function getPastVotes(address account, uint256 past) external view returns (uint256) {
+        require(past < block.number);
+        return balanceOf[account];
+    }
     string public name = "ParticipationToken";
     string public symbol = "PTKN";
     uint8 public decimals = 18;
@@ -96,6 +106,7 @@ contract MockERC20 is IERC20 {
 
         /* ────────── set‑up ────────── */
         function setUp() public {
+            vm.warp(100);
             token = new MockERC20();
             hats = new MockHats();
             exec = new MockExecutor();
@@ -188,12 +199,6 @@ contract MockERC20 is IERC20 {
 
             /* build empty 2‑option batches */
             IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
-            batches[0] = new IExecutor.Call[](1);
-            batches[1] = new IExecutor.Call[](1);
-
-            batches[0][0] = IExecutor.Call({target: address(0xCA11), value: 0, data: ""});
-            batches[1][0] = IExecutor.Call({target: address(0xCA11), value: 0, data: ""});
-
             bytes memory title = bytes("Test Proposal");
             bytes32 descriptionHash = bytes32(0);
             uint256[] memory hatIds = new uint256[](0);
@@ -223,32 +228,19 @@ contract MockERC20 is IERC20 {
 
         /* ───────────────────────── VOTING paths ───────────────────────── */
 
-        function _create() internal returns (uint256) {
-            /* anyone with creator hat */
-            vm.startPrank(alice);
+        function _create() internal returns (uint256 id) {
+            id = hv.proposalsCount();
+            vm.prank(alice);
+            hv.createProposal(bytes("Signal"), bytes32(0), 15, 2, new IExecutor.Call[][](0), new uint256[](0));
+        }
 
+        function _createBinding() internal returns (uint256 id) {
+            id = hv.proposalsCount();
             IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
             batches[0] = new IExecutor.Call[](1);
-            batches[1] = new IExecutor.Call[](1);
-
-            batches[0][0] = IExecutor.Call({
-                target: address(0xCA11), // Use the same target that was allowed during initialization
-                value: 0,
-                data: ""
-            });
-
-            batches[1][0] = IExecutor.Call({
-                target: address(0xCA11), // Use the same target that was allowed during initialization
-                value: 0,
-                data: ""
-            });
-
-            bytes memory title = bytes("Test Proposal");
-            bytes32 descriptionHash = bytes32(0);
-            uint256[] memory hatIds = new uint256[](0);
-            hv.createProposal(title, descriptionHash, 15, 2, batches, hatIds);
-            vm.stopPrank();
-            return hv.proposalsCount() - 1;
+            batches[0][0] = IExecutor.Call(address(0xCA11), 0, "");
+            vm.prank(alice);
+            hv.createProposal(bytes("Binding"), bytes32(0), 1440, 2, batches, new uint256[](0));
         }
 
         function _createHatPoll(uint8 opts, uint256[] memory hatIds) internal returns (uint256) {
@@ -299,7 +291,7 @@ contract MockERC20 is IERC20 {
 
         function testBlendAndExecution() public {
             // Create the proposal first
-            uint256 id = _create();
+            uint256 id = _createBinding();
 
             // The quadratic flag is already set during initialization for this test
             // or we could update it before creating the proposal
@@ -317,7 +309,7 @@ contract MockERC20 is IERC20 {
             hv.vote(id, idx, w); // should succeed with PT power only
 
             /* advance time, finalise */
-            vm.warp(block.timestamp + 16 minutes);
+            vm.warp(block.timestamp + 3 days);
             vm.prank(alice);
             (uint256 win, bool ok) = hv.announceWinner(id);
 
@@ -1547,12 +1539,12 @@ contract MockERC20 is IERC20 {
             hv.setConfig(HybridVoting.ConfigKey.EXECUTOR, abi.encode(address(revertExec)));
 
             // Create a proposal with a batch (targets the allowed address)
-            uint256 id = _create();
+            uint256 id = _createBinding();
 
             _voteYES(alice);
             _voteYES(carol);
 
-            vm.warp(block.timestamp + 16 minutes);
+            vm.warp(block.timestamp + 3 days);
 
             // announceWinner should NOT revert even though execution fails
             // Expect ProposalExecutionFailed event
@@ -1576,10 +1568,10 @@ contract MockERC20 is IERC20 {
             vm.prank(address(exec));
             hv.setConfig(HybridVoting.ConfigKey.EXECUTOR, abi.encode(address(revertExec)));
 
-            uint256 id = _create();
+            uint256 id = _createBinding();
             _voteYES(alice);
             _voteYES(carol);
-            vm.warp(block.timestamp + 16 minutes);
+            vm.warp(block.timestamp + 3 days);
 
             // First finalize: execution reverts, ProposalExecutionFailed is emitted, no revert.
             vm.expectEmit(true, true, false, false);
@@ -1590,16 +1582,15 @@ contract MockERC20 is IERC20 {
             assertEq(winner, 0, "Option 0 should win");
 
             // The proposal is NOT bricked: it can be re-finalized because executed stayed false.
-            // Repair the executor (swap back to the working MockExecutor) and retry.
-            vm.prank(address(revertExec));
-            hv.setConfig(HybridVoting.ConfigKey.EXECUTOR, abi.encode(address(exec)));
+            // Repair the original executor and retry.
+            revertExec.repair();
 
             // Retry: this time execution succeeds and ProposalExecuted fires.
             vm.prank(alice);
             (uint256 winner2, bool valid2) = hv.announceWinner(id);
             assertTrue(valid2, "Proposal still valid on retry");
             assertEq(winner2, 0, "Option 0 still wins on retry");
-            assertEq(exec.lastId(), id, "Working executor received the retried batch");
+            assertEq(revertExec.executions(), 1);
 
             // Now that execution actually succeeded, executed==true: a third finalize reverts.
             vm.expectRevert(VotingErrors.AlreadyExecuted.selector);
@@ -1637,12 +1628,11 @@ contract MockERC20 is IERC20 {
             vm.startPrank(alice);
             IExecutor.Call[][] memory batches = new IExecutor.Call[][](2);
             batches[0] = new IExecutor.Call[](1);
-            batches[1] = new IExecutor.Call[](1);
+
             batches[0][0] = IExecutor.Call({target: address(hv), value: 0, data: abi.encodeWithSignature("pause()")});
-            batches[1][0] = IExecutor.Call({target: address(0xCA11), value: 0, data: ""});
             uint256[] memory hatIds = new uint256[](0);
             // No revert: self-targeting config-change proposals are the governance mechanism.
-            hv.createProposal(bytes("Self Amend"), bytes32(0), 15, 2, batches, hatIds);
+            hv.createProposal(bytes("Self Amend"), bytes32(0), 1440, 2, batches, hatIds);
             vm.stopPrank();
         }
 
@@ -1679,7 +1669,15 @@ contract MockERC20 is IERC20 {
 
     /// @dev Executor that always reverts on execute
     contract RevertingExecutor is IExecutor {
-        function execute(uint256, Call[] calldata) external pure {
-            revert("Execution deliberately failed");
+        bool private repaired;
+        uint256 public executions;
+
+        function repair() external {
+            repaired = true;
+        }
+
+        function execute(uint256, Call[] calldata) external {
+            require(repaired, "execution unavailable");
+            ++executions;
         }
     }

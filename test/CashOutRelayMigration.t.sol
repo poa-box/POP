@@ -9,6 +9,7 @@ import {
     ReentrancyGuardUpgradeable
 } from "lib/openzeppelin-contracts-upgradeable/contracts/utils/ReentrancyGuardUpgradeable.sol";
 import {OwnableUpgradeable} from "lib/openzeppelin-contracts-upgradeable/contracts/access/OwnableUpgradeable.sol";
+import {MockUSDC} from "./CashOutRelay.t.sol";
 import {CashOutRelay} from "../src/cashout/CashOutRelay.sol";
 
 /// @dev Byte-for-byte replica of the PRE-migration (sequential + __gap) CashOutRelay storage
@@ -62,7 +63,7 @@ contract LegacyCashOutRelay is Initializable, UUPSUpgradeable, ReentrancyGuardUp
 ///         storage image, mirroring the live Base upgradeToAndCall path.
 contract CashOutRelayMigrationTest is Test {
     address constant ESCROW = 0x777777779d229cdF3110e9de47943791c26300Ef;
-    address constant BASE_USDC = 0x833589fCD6eDb6E08f4c7C32D4f71b54bdA02913;
+    address BASE_USDC;
     address constant CCTP = 0x1682Ae6375C4E4A97e4B583BC394c861A46D8962;
     address constant OWNER = 0xA6F4D9f44Dd980b7168D829d5f74c2b00a46b2c9;
 
@@ -70,6 +71,7 @@ contract CashOutRelayMigrationTest is Test {
     address proxy;
 
     function setUp() public {
+        BASE_USDC = address(new MockUSDC());
         LegacyCashOutRelay impl = new LegacyCashOutRelay();
         bytes memory initData =
             abi.encodeWithSelector(LegacyCashOutRelay.initialize.selector, ESCROW, BASE_USDC, CCTP, OWNER);
@@ -110,6 +112,27 @@ contract CashOutRelayMigrationTest is Test {
         assertEq(address(uint160(uint256(slot2))), address(0), "old owner slot zeroed");
     }
 
+    function testLegacyMigrationPreservesUnattributedUsdcUntilItsReceiptIsResolved() public {
+        MockUSDC token = MockUSDC(BASE_USDC);
+        token.mint(proxy, 7);
+        CashOutRelay implementation = new CashOutRelay();
+        vm.prank(OWNER);
+        legacy.upgradeToAndCall(address(implementation), abi.encodeCall(CashOutRelay.migrateToV2, ()));
+        CashOutRelay relay = CashOutRelay(payable(proxy));
+        assertEq(relay.quarantinedUsdc(), 7);
+        vm.startPrank(OWNER);
+        vm.expectRevert(CashOutRelay.WouldDrainRecoveryFunds.selector);
+        relay.emergencyRecover(BASE_USDC, OWNER, 1);
+        bytes32 receipt = keccak256("legacy transfer receipt");
+        relay.resolveQuarantinedUsdc(receipt, OWNER, 3);
+        vm.expectRevert(CashOutRelay.DeliveryAlreadyProcessed.selector);
+        relay.resolveQuarantinedUsdc(receipt, OWNER, 3);
+        vm.stopPrank();
+        assertTrue(relay.isDeliveryProcessed(receipt));
+        assertEq(token.balanceOf(OWNER), 3);
+        assertEq(relay.quarantinedUsdc(), 4);
+    }
+
     /// @notice The migration reinitializer is burned — a second migrateToV2 reverts.
     function testMigration_ReinitializerBurned() public {
         CashOutRelay newImpl = new CashOutRelay();
@@ -127,8 +150,7 @@ contract CashOutRelayMigrationTest is Test {
         UUPSUpgradeable(proxy).upgradeToAndCall(address(newImpl2), abi.encodeCall(CashOutRelay.migrateToV2, ()));
     }
 
-    /// @notice Post-migration the contract is fully operational: owner can set the Bungee
-    ///         executor and the H-01 gate is live.
+    /// @notice Migration preserves legacy configuration and requires a separate funded adapter.
     function testMigration_OperationalAfterMigrate() public {
         CashOutRelay newImpl = new CashOutRelay();
         vm.prank(OWNER);
@@ -142,14 +164,21 @@ contract CashOutRelayMigrationTest is Test {
         relay.setBungeeExecutor(bungee);
         assertEq(relay.bungeeExecutor(), bungee);
 
-        // executeData is gated — an attacker is rejected.
+        assertEq(relay.fundedBridgeExecutor(), address(0));
         uint256[] memory amounts = new uint256[](1);
         amounts[0] = 1e6;
         address[] memory tokens = new address[](1);
         tokens[0] = BASE_USDC;
-        vm.prank(address(0xBAD));
-        vm.expectRevert(CashOutRelay.NotAuthorizedExecutor.selector);
+        vm.prank(bungee);
+        vm.expectRevert(CashOutRelay.LegacyDeliveryDisabled.selector);
         relay.executeData(bytes32(0), amounts, tokens, "");
+        vm.prank(bungee);
+        vm.expectRevert(CashOutRelay.NotAuthorizedExecutor.selector);
+        relay.executeFundedDelivery(bytes32(0), amounts, tokens, "");
+
+        vm.prank(OWNER);
+        relay.setFundedBridgeExecutor(bungee);
+        assertEq(relay.fundedBridgeExecutor(), bungee);
     }
 
     /// @notice Migration refuses to run if the legacy proxy has outstanding failed-deposit funds,
